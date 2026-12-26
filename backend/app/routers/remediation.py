@@ -99,7 +99,7 @@ def _build_fairness_steps(failed_results: List[ValidationResult]) -> List[Dict[s
 def _build_privacy_steps(privacy_report: Dict[str, Any]) -> List[Dict[str, Any]]:
     steps: List[Dict[str, Any]] = []
     pii_results = privacy_report.get("pii_results", []) if isinstance(privacy_report, dict) else []
-    pii_cols = [p.get("column") for p in pii_results if isinstance(p, dict) and p.get("is_pii") and p.get("column")]
+    pii_cols = [p.get("column_name") for p in pii_results if isinstance(p, dict) and p.get("is_pii") and p.get("column_name")]
     if pii_cols:
         steps.append(
             _step(
@@ -134,7 +134,7 @@ def _build_privacy_steps(privacy_report: Dict[str, Any]) -> List[Dict[str, Any]]
         steps.append(
             _step(
                 "priv-dp",
-                f"Mitigate DP budget issue: measured ε={_fmt_num(dp.get('measured_epsilon'), 4)} exceeds target ε={_fmt_num(dp.get('target_epsilon'), 4)}.",
+                f"Reduce the Estimated Privacy Risk Score (heuristic): {_fmt_num(dp.get('measured_epsilon'), 4)} is above the target {_fmt_num(dp.get('target_epsilon'), 4)}. This is not a formal privacy guarantee.",
                 "/knowledge-base#privacy",
             )
         )
@@ -143,8 +143,8 @@ def _build_privacy_steps(privacy_report: Dict[str, Any]) -> List[Dict[str, Any]]
     if isinstance(hipaa, dict) and hipaa and not hipaa.get("overall_passed"):
         failed_identifiers = []
         for item in hipaa.get("results", []):
-            if isinstance(item, dict) and not item.get("passed") and item.get("identifier"):
-                failed_identifiers.append(str(item.get("identifier")))
+            if isinstance(item, dict) and not item.get("passed") and item.get("label"):
+                failed_identifiers.append(str(item.get("label")))
         details = f" Failed checks: {', '.join(failed_identifiers[:5])}." if failed_identifiers else ""
         steps.append(
             _step(

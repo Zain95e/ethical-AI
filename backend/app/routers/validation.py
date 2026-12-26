@@ -24,10 +24,11 @@ from ..models.custom_rule import CustomRule
 from ..models.requirement import Requirement
 from ..models.validation import Validation, ValidationResult, ValidationStatus
 from ..models.audit_log import AuditLog, AuditAction, ResourceType
-from ..services.model_loader import UniversalModelLoader
+from ..services.model_loader import UniversalModelLoader, encode_text_features
 from ..validators.fairness_validator import FairnessValidator
-from ..validators.explainability_engine import ExplainabilityEngine
-from ..validators.privacy_validator import PrivacyValidator
+from ..validators.explainability_engine import ExplainabilityEngine, RANDOM_SEED
+from ..validators.accountability_tracker import run_artifact_dir
+from ..validators.privacy_validator import PrivacyValidator, ensure_sensitive_not_quasi
 from ..middleware.logging_config import get_logger
 
 logger = get_logger("routers.validation")
@@ -154,6 +155,20 @@ class PrivacyResultResponse(BaseModel):
     recommendations: List[str]
 
 
+def _reject_impossible_l_diversity(
+    selected_checks: Optional[List[str]],
+    quasi_identifiers: Optional[List[str]],
+    sensitive_attribute: Optional[str],
+) -> None:
+    """400 when l-diversity is selected with a sensitive attribute that is also a quasi-identifier."""
+    if selected_checks and 'l_diversity' not in {c.lower() for c in selected_checks}:
+        return
+    try:
+        ensure_sensitive_not_quasi(quasi_identifiers, sensitive_attribute)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 async def verify_access(
     db: AsyncSession,
     current_user: User,
@@ -175,6 +190,13 @@ async def verify_access(
         return False
     
     return True
+
+
+async def _verify_validation_access(db: AsyncSession, current_user: User, validation: Any) -> None:
+    """403 unless the user can access the dataset's project (for a Validation or ValidationSuite)."""
+    dataset = await db.get(Dataset, validation.dataset_id)
+    if not dataset or not await verify_access(db, current_user, dataset.project_id):
+        raise HTTPException(status_code=403, detail="Access denied")
 
 
 async def _get_project_custom_fairness_rules(
@@ -230,6 +252,9 @@ async def run_fairness_validation(
     
     if not dataset_record:
         raise HTTPException(status_code=404, detail="Dataset not found")
+    
+    if not await verify_access(db, current_user, dataset_record.project_id):
+        raise HTTPException(status_code=403, detail="Access denied")
 
     if not model_record.file_path or not os.path.exists(model_record.file_path):
         raise HTTPException(
@@ -274,6 +299,8 @@ async def run_fairness_validation(
     )
     
     try:
+        from ..tasks.validation_tasks import _align_features_to_model, is_positive_label
+        
         # Load model
         model = UniversalModelLoader.load(model_record.file_path)
         
@@ -282,15 +309,21 @@ async def run_fairness_validation(
         
         # Prepare data
         X = df.drop(columns=[request.target_column])
-        y_true = df[request.target_column].values
+        y_true = df[request.target_column]
         sensitive = df[request.sensitive_feature].values
         
-        # Handle non-numeric features (simple label encoding)
-        for col in X.select_dtypes(include=['object']).columns:
-            X[col] = pd.factorize(X[col])[0]
+        # Handle non-numeric features
+        X = encode_text_features(X, model)
+        X = _align_features_to_model(X, model, context="fairness", allow_missing_fill=True)
         
         # Get predictions
-        y_pred = model.predict(X.values)
+        y_pred = pd.Series(model.predict(X if model.model_type == "sklearn" else X.values))
+        
+        # Text labels become 0/1, with the same rule as the background run
+        y_true, y_pred = (
+            (y if pd.api.types.is_numeric_dtype(y) else is_positive_label(y).astype(int)).to_numpy()
+            for y in (y_true, y_pred)
+        )
         
         # Run fairness validation
         thresholds = request.thresholds or {
@@ -370,13 +403,13 @@ async def run_fairness_validation(
         return FairnessResultResponse(
             validation_id=validation.id,
             status="completed",
-            overall_passed=report.overall_passed,
-            metrics=metrics,
+            overall_passed=bool(report.overall_passed),
+            metrics=_json_safe(metrics),
             group_metrics={
                 "groups": report.groups,
                 "sample_sizes": report.sample_sizes
             },
-            visualizations=report.visualizations
+            visualizations=_json_safe(report.visualizations)
         )
         
     except Exception as e:
@@ -470,6 +503,8 @@ async def run_fairness_from_predictions(
         y_pred_raw = df[request.prediction_column]
         y_true_raw = df[request.actual_column] if request.actual_column else y_pred_raw
         
+        from ..tasks.validation_tasks import is_positive_label
+        
         def _to_binary(series: pd.Series) -> np.ndarray:
             # Handle numeric series first
             if pd.api.types.is_numeric_dtype(series):
@@ -490,7 +525,7 @@ async def run_fairness_from_predictions(
             # 2. If nothing matches, try fuzzy match
             if not mask.any():
                 fuzzy_pattern = '>|high|yes|true|1|approved|positive|success|pass'
-                mask = s_str.str.contains(fuzzy_pattern, na=False)
+                mask = is_positive_label(s_str, fuzzy_pattern)
             
             # 3. Fallback: use the second most frequent value as positive if binary
             if not mask.any() and s_str.nunique() == 2:
@@ -626,6 +661,17 @@ async def run_transparency_validation(
     if not dataset_record:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
+    if not await verify_access(db, current_user, dataset_record.project_id):
+        raise HTTPException(status_code=403, detail="Access denied")
+    
+    target_column = request.target_column or dataset_record.target_column
+    if not target_column or target_column not in (dataset_record.columns or []):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Target column '{target_column}' not found in dataset" if target_column
+            else "target_column is required for transparency validation"
+        )
+    
     # Create validation record
     validation = Validation(
         model_id=model_record.id,
@@ -639,6 +685,8 @@ async def run_transparency_validation(
     await db.refresh(validation)
     
     try:
+        from ..tasks.validation_tasks import _held_out_metrics, _prepare_transparency_inputs
+        
         # Load model
         model = UniversalModelLoader.load(model_record.file_path)
         
@@ -646,26 +694,20 @@ async def run_transparency_validation(
         df = pd.read_csv(dataset_record.file_path)
         
         # Prepare data
-        X = df.drop(columns=[request.target_column])
-        y = df[request.target_column].values
-        feature_names = X.columns.tolist()
-        
-        # Handle non-numeric features
-        for col in X.select_dtypes(include=['object']).columns:
-            X[col] = pd.factorize(X[col])[0]
-        
+        X, y, model, categories = _prepare_transparency_inputs(df, target_column, model)
         X_values = X.values
         
-        # Sample for performance
+        # Small sample for SHAP only (performance)
         sample_size = min(request.sample_size, len(X_values))
-        indices = np.random.choice(len(X_values), sample_size, replace=False)
+        indices = np.random.default_rng(RANDOM_SEED).choice(len(X_values), sample_size, replace=False)
         X_sample = X_values[indices]
         
         # Initialize explainability engine
         engine = ExplainabilityEngine(
             model=model,
             X_train=X_sample,
-            feature_names=feature_names
+            feature_names=X.columns.tolist(),
+            categorical_names=categories
         )
         
         # Get global explanations
@@ -673,12 +715,15 @@ async def run_transparency_validation(
         
         # Generate model card
         model_card = engine.generate_model_card(
-            model_name=model_record.name,
-            model_version=model_record.version,
-            intended_use="Classification",
-            training_data=f"{dataset_record.name} ({dataset_record.row_count} samples)",
-            evaluation_data=f"{sample_size} samples",
-            performance_metrics={}
+            X_test=X_values,
+            y_test=y,
+            additional_info={
+                "model_name": model_record.name,
+                "model_version": model_record.version,
+                "intended_use": "Classification",
+                "training_data_description": f"{dataset_record.name} ({dataset_record.row_count} samples)"
+            },
+            held_out_metrics=_held_out_metrics(model_record)
         )
         
         # Update validation status
@@ -728,8 +773,8 @@ async def run_transparency_validation(
             validation_id=validation.id,
             status="completed",
             global_importance=_json_safe(importance_dict),
-            model_card=_json_safe(model_card.to_dict()),
-            visualizations=_json_safe(global_exp.visualizations)
+            model_card=_json_safe(model_card),
+            visualizations=None
         )
         
     except Exception as e:
@@ -786,6 +831,10 @@ async def run_privacy_validation(
     
     if not await verify_access(db, current_user, dataset_record.project_id):
         raise HTTPException(status_code=403, detail="Access denied")
+    
+    _reject_impossible_l_diversity(
+        request.selected_checks, request.quasi_identifiers, request.sensitive_attribute
+    )
     
     # Create validation record (no model for privacy checks)
     validation = Validation(
@@ -891,7 +940,7 @@ async def run_privacy_validation(
             raise HTTPException(status_code=400, detail="No privacy checks selected")
         
         # Run validation
-        report = validator.validate(requirements)
+        report = validator.validate({'pii_detection': False, **requirements})
         
         # Update validation status
         validation.status = ValidationStatus.COMPLETED
@@ -944,7 +993,12 @@ async def run_privacy_validation(
             recommendations=_json_safe(report.recommendations)
         )
         
-    except HTTPException:
+    except HTTPException as e:
+        # Invalid request: do not leave the run marked as running
+        validation.status = ValidationStatus.FAILED
+        validation.error_message = str(e.detail)[:2000]
+        validation.completed_at = datetime.now(timezone.utc)
+        await db.commit()
         raise
     except Exception as e:
         try:
@@ -989,6 +1043,8 @@ async def get_validation_status(
     
     if not validation:
         raise HTTPException(status_code=404, detail="Validation not found")
+    
+    await _verify_validation_access(db, current_user, validation)
     
     return ValidationStatusResponse(
         id=validation.id,
@@ -1191,6 +1247,34 @@ async def run_all_validations(
     if not dataset_record:
         raise HTTPException(status_code=404, detail="Dataset not found")
     
+    if not await verify_access(db, current_user, dataset_record.project_id):
+        raise HTTPException(status_code=403, detail="Access denied")
+    
+    if not request.selected_validations or "privacy" in {v.lower() for v in request.selected_validations}:
+        _reject_impossible_l_diversity(
+            request.privacy_config.get("selected_checks"),
+            request.privacy_config.get("quasi_identifiers"),
+            request.privacy_config.get("sensitive_attribute"),
+        )
+    
+    if request.requirement_ids:
+        # IDs of deleted requirements (e.g. from an old preset) are ignored by the task
+        project_ids = {dataset_record.project_id, *([model_record.project_id] if model_record else [])}
+        result = await db.execute(
+            select(Requirement.id).where(
+                Requirement.id.in_(request.requirement_ids),
+                Requirement.project_id.not_in(project_ids),
+            )
+        )
+        if result.first():
+            raise HTTPException(status_code=403, detail="A selected requirement belongs to another project")
+    
+    if request.fairness_validation_id:
+        linked = await db.get(Validation, request.fairness_validation_id)
+        if not linked:
+            raise HTTPException(status_code=404, detail="Fairness validation not found")
+        await _verify_validation_access(db, current_user, linked)
+    
     # Create validation suite
     suite = ValidationSuite(
         model_id=request.model_id,
@@ -1254,7 +1338,11 @@ async def run_all_validations(
 
 
 @router.get("/task/{task_id}", response_model=TaskStatusResponse)
-async def get_task_status(task_id: str):
+async def get_task_status(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
     """
     Get the status of a background validation task.
     
@@ -1268,6 +1356,15 @@ async def get_task_status(task_id: str):
     """
     from celery.result import AsyncResult
     from ..celery_app import celery_app
+    from ..models.validation_suite import ValidationSuite
+    
+    result = await db.execute(
+        select(ValidationSuite).where(ValidationSuite.celery_task_id == task_id)
+    )
+    suite = result.scalar_one_or_none()
+    if not suite:
+        raise HTTPException(status_code=404, detail="Task not found")
+    await _verify_validation_access(db, current_user, suite)
     
     task = AsyncResult(task_id, app=celery_app)
     
@@ -1434,12 +1531,7 @@ async def get_suite_results(
                     import os
                     from ..config import settings
 
-                    artifact_base = os.path.join(
-                        settings.mlflow_artifact_location,
-                        "1",
-                        transparency_val.mlflow_run_id,
-                        "artifacts"
-                    )
+                    artifact_base = run_artifact_dir(transparency_val.mlflow_run_id)
 
                     # 1. Model Card
                     model_card_path = os.path.join(artifact_base, "model_card.json")
@@ -1468,22 +1560,7 @@ async def get_suite_results(
                         with open(lime_path, "r", encoding="utf-8") as f:
                             lime_data = json.load(f)
                             transparency_data["lime_explanations"] = lime_data.get("lime_explanations")
-
-                    # 5. Explanation Fidelity from MLflow metrics
-                    fidelity_path = os.path.join(
-                        settings.mlflow_artifact_location,
-                        "1",
-                        transparency_val.mlflow_run_id,
-                        "metrics",
-                        "explanation_fidelity"
-                    )
-                    if os.path.exists(fidelity_path):
-                        with open(fidelity_path, "r", encoding="utf-8") as f:
-                            lines = f.readlines()
-                            if lines:
-                                last_line = lines[-1].strip().split()
-                                if len(last_line) >= 2:
-                                    transparency_data["explanation_fidelity"] = float(last_line[1])
+                            transparency_data["explanation_fidelity"] = lime_data.get("explanation_fidelity")
                 except Exception as e:
                     logger.error("Failed to load transparency fallback details: %s", e)
 
@@ -1545,10 +1622,7 @@ async def get_suite_results(
                     from ..config import settings
 
                     artifact_path = os.path.join(
-                        settings.mlflow_artifact_location,
-                        "1",
-                        privacy_val.mlflow_run_id,
-                        "artifacts",
+                        run_artifact_dir(privacy_val.mlflow_run_id),
                         "privacy_report.json",
                     )
                     if os.path.exists(artifact_path):
@@ -1636,10 +1710,7 @@ async def get_privacy_details(
         
         # Try direct file access first (faster and avoids MLflow client issues)
         artifact_path = os.path.join(
-            settings.mlflow_artifact_location,
-            "1",  # Experiment ID
-            privacy_val.mlflow_run_id,
-            "artifacts",
+            run_artifact_dir(privacy_val.mlflow_run_id),
             "privacy_report.json"
         )
         
@@ -1723,18 +1794,7 @@ async def get_transparency_details(
         from ..config import settings
         import os
         
-        # FIX: Use absolute path based on this file's location to avoid working directory issues
-        # Get the backend directory (2 levels up from this file: routers -> app -> backend)
-        backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        mlruns_dir = os.path.join(backend_dir, "mlruns")
-        
-        # Direct file access with absolute path
-        artifact_base = os.path.join(
-            mlruns_dir,
-            "1",  # Experiment ID
-            transparency_val.mlflow_run_id,
-            "artifacts"
-        )
+        artifact_base = run_artifact_dir(transparency_val.mlflow_run_id)
         
         logger.info(f"Looking for transparency artifacts in: {artifact_base}")
         

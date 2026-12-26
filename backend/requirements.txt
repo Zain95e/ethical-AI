@@ -32,6 +32,7 @@ numpy>=2.0.0  # If issues, change to >=1.26.4,<2.0 later
 matplotlib>=3.9.0
 seaborn>=0.13.2
 joblib>=1.4.0
+openpyxl>=3.1.0  # Excel report export and .xlsx dataset upload
 
 # Explainability Libraries
 shap>=0.46.0  # Better compatibility

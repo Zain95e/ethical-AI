@@ -28,7 +28,7 @@ class TestListProjects:
 
     async def test_list_unauthenticated(self, client: AsyncClient):
         resp = await client.get("/api/v1/projects")
-        assert resp.status_code == 403
+        assert resp.status_code in (401, 403)  # depends on the FastAPI version
 
 
 class TestCreateProject:
@@ -88,7 +88,7 @@ class TestDeleteProject:
         project_id = create_resp.json()["id"]
 
         resp = await auth_client.delete(f"/api/v1/projects/{project_id}")
-        assert resp.status_code == 200
+        assert resp.status_code == 204
 
         # Should not appear in list anymore
         list_resp = await auth_client.get("/api/v1/projects")

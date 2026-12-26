@@ -30,6 +30,40 @@ from sklearn.base import BaseEstimator, TransformerMixin
 logger = logging.getLogger(__name__)
 
 
+def _text_columns(X: pd.DataFrame) -> list:
+    return [c for c in X.columns if not pd.api.types.is_numeric_dtype(X[c])]
+
+
+def _raw_text_columns(step: Any, columns: list) -> set:
+    """Columns that a fitted sklearn step encodes itself (or drops), so raw text is fine."""
+    step = getattr(step, 'best_estimator_', step)
+    if hasattr(step, 'steps'):
+        for _, inner in step.steps:
+            if isinstance(inner, DataCleaner):
+                return set()  # turns text into batch-order numbers, not the training ones
+            found = _raw_text_columns(inner, columns)
+            if found:
+                return found
+        return set()
+    if hasattr(step, 'transformers_'):
+        found = set()
+        for _, inner, selected in step.transformers_:
+            if np.isscalar(selected):
+                selected = [selected]
+            if not isinstance(selected, slice):
+                selected = list(selected)
+                if not selected:
+                    continue
+            if isinstance(selected, list) and isinstance(selected[0], str):
+                names = selected
+            else:  # positions, slice or boolean mask
+                names = list(np.array(columns, dtype=object)[selected])
+            found |= set(names) if isinstance(inner, str) and inner == 'drop' else _raw_text_columns(inner, names)
+        return found
+    # Fitted one-hot/ordinal/target encoders and category_encoders all end in "Encoder"
+    return set(columns) if type(step).__name__.endswith('Encoder') else set()
+
+
 class DataCleaner(BaseEstimator, TransformerMixin):
     """
     Custom sklearn transformer that strips whitespace from string columns
@@ -195,6 +229,7 @@ class SklearnModelWrapper(ModelWrapper):
 
     def __init__(self, model: Any):
         self._model = model
+        self.category_mappings: dict = {}  # column -> {text: number used in training}
         self._fix_sklearn_compatibility()
         self._validate_model()
         # Cache feature schema at init so every predict() call is fast
@@ -306,6 +341,17 @@ class SklearnModelWrapper(ModelWrapper):
         """Validate that the model has required methods."""
         # Unwrap dict-wrapped models (common pattern: {"model": clf, "scaler": scaler, ...})
         if isinstance(self._model, dict):
+            encoders = (
+                self._model.get("category_mappings")
+                or self._model.get("label_encoders")
+                or self._model.get("encoders")
+            )
+            if isinstance(encoders, dict):
+                self.category_mappings = {
+                    col: enc if isinstance(enc, dict) else {v: i for i, v in enumerate(enc.classes_)}
+                    for col, enc in encoders.items()
+                    if isinstance(enc, dict) or hasattr(enc, "classes_")
+                }
             for key in ("model", "classifier", "estimator", "pipeline", "clf"):
                 if key in self._model and hasattr(self._model[key], "predict"):
                     logger.info(f"Unwrapped dict-packaged model from key '{key}'")
@@ -516,6 +562,52 @@ class SklearnModelWrapper(ModelWrapper):
     def raw_model(self) -> Any:
         """Access the underlying sklearn model."""
         return self._model
+
+
+def encode_text_features(X: pd.DataFrame, model: Any) -> pd.DataFrame:
+    """Make text columns match what the model saw in training.
+
+    Text the model encodes itself stays raw; other text uses the mapping saved
+    with the model. Text columns the model does not use are dropped. Raises
+    ValueError if a needed column has no mapping, rather than guessing codes.
+    """
+    names = getattr(model, 'feature_names', None)
+    X = X.drop(columns=[c for c in _text_columns(X) if names and c not in names])
+    text = _text_columns(X)
+    if not text:
+        return X
+
+    raw_ok = _raw_text_columns(getattr(model, 'raw_model', model), list(names or X.columns))
+    mappings = getattr(model, 'category_mappings', {})
+    unmapped = []
+    for col in text:
+        if col in raw_ok:
+            continue
+        values = X[col].dropna()
+        if col in mappings:
+            mapping = {str(k).strip(): v for k, v in mappings[col].items()}
+            unknown = sorted(set(values.astype(str).str.strip()) - set(mapping))
+            if unknown:
+                raise ValueError(
+                    f"Column '{col}' has values that were not in the training mapping: {unknown[:10]}."
+                )
+            X[col] = X[col].map(lambda v: v if pd.isna(v) else mapping[str(v).strip()]).astype(float)
+        elif values.map(lambda v: isinstance(v, (bool, np.bool_))).all():
+            X[col] = X[col].astype(float)  # True/False column with gaps, or an empty column
+        else:
+            unmapped.append(col)
+
+    n_expected = getattr(model, '_expected_n_features', None)
+    if unmapped and not names and X.shape[1] - len(unmapped) == n_expected:
+        return X.drop(columns=unmapped)  # the other columns already fill every model input
+    if unmapped:
+        raise ValueError(
+            f"Text column(s) {unmapped} cannot be converted to numbers: the model has no built-in "
+            "encoder for them and no saved training mapping. Upload a Pipeline that includes the "
+            "encoder, save the model as {'model': model, 'category_mappings': {column: {text: number}}}, "
+            "or upload a dataset that is already encoded the way the model was trained."
+        )
+    return X
 
 
 class TensorFlowModelWrapper(ModelWrapper):

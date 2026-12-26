@@ -11,6 +11,7 @@ Reference: Supports regulatory compliance by maintaining complete
 audit trails of all validation activities.
 """
 
+import glob
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -80,6 +81,25 @@ class ModelVersion:
             "metadata": self.metadata,
             "validation_count": len(self.validation_history)
         }
+
+
+def run_artifact_dir(run_id: str) -> str:
+    """Local folder with the artifacts of an MLflow run, whatever its experiment ID."""
+    from app.config import settings
+
+    root = settings.mlflow_artifact_location
+    found = glob.glob(os.path.join(glob.escape(root), "*", run_id, "artifacts"))
+    if found:
+        return found[0]
+    try:
+        # Not in the configured folder: ask MLflow where it stored this run
+        from mlflow.tracking import MlflowClient
+        from mlflow.utils.file_utils import local_file_uri_to_path
+        run = MlflowClient(tracking_uri=settings.mlflow_tracking_uri).get_run(run_id)
+        return local_file_uri_to_path(run.info.artifact_uri)
+    except Exception as e:
+        logger.warning(f"Could not find artifacts for MLflow run {run_id}: {e}")
+        return os.path.join(root, "1", run_id, "artifacts")
 
 
 class AccountabilityTracker:

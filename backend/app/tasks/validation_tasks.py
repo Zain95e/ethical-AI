@@ -6,6 +6,7 @@ validations to run without blocking HTTP requests.
 """
 
 import os
+import json
 import logging
 import asyncio
 from pathlib import Path
@@ -24,10 +25,10 @@ from app.models.validation import Validation, ValidationStatus, ValidationResult
 from app.models.ml_model import MLModel
 from app.models.dataset import Dataset
 from app.models.audit_log import AuditLog, AuditAction, ResourceType
-from app.services.model_loader import UniversalModelLoader
+from app.services.model_loader import UniversalModelLoader, encode_text_features
 from app.validators.fairness_validator import FairnessValidator
-from app.validators.explainability_engine import ExplainabilityEngine
-from app.validators.privacy_validator import PrivacyValidator
+from app.validators.explainability_engine import ExplainabilityEngine, RANDOM_SEED
+from app.validators.privacy_validator import PrivacyValidator, ensure_sensitive_not_quasi
 from app.validators.accountability_tracker import AccountabilityTracker
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,110 @@ def _align_features_to_model(
     return X
 
 
+class _RawTextModel:
+    """Lets SHAP/LIME work on integer codes while the model still receives raw text."""
+
+    def __init__(self, model: Any, columns: list, categories: Dict[int, list]):
+        self._wrapped = model
+        self._columns = columns
+        self._categories = categories
+
+    def __getattr__(self, name):
+        if name.startswith('__') or name == '_wrapped':
+            raise AttributeError(name)
+        return getattr(self._wrapped, name)
+
+    def _decode(self, X) -> pd.DataFrame:
+        df = pd.DataFrame(np.asarray(X, dtype=float), columns=self._columns)
+        for i, labels in self._categories.items():
+            # code -1 (missing value) picks the trailing NaN
+            lookup = np.array([*labels, np.nan], dtype=object)
+            df[self._columns[i]] = lookup[np.rint(df.iloc[:, i]).astype(int)]
+        return df
+
+    def predict(self, X):
+        return self._wrapped.predict(self._decode(X))
+
+    def predict_proba(self, X):
+        return self._wrapped.predict_proba(self._decode(X))
+
+
+def is_positive_label(labels: pd.Series, keywords: str = '>|high|yes|true|1|approved') -> pd.Series:
+    """True where a text label contains a positive keyword that is not negated.
+
+    ponytail: English keyword matching; "not approved" and "disapproved" are handled,
+    synonyms are not. Let the user pick the positive label if this is not enough.
+    """
+    text = labels.astype(str).str.lower()
+    negated = rf'(?:^|[^a-z])(?:(?:not|never)[^a-z].*|(?:non|no|un|dis)[\s_-]*)(?:{keywords})'
+    return text.str.contains(keywords, regex=True) & ~text.str.contains(negated, regex=True)
+
+
+def _drop_sensitive_if_unused(df: pd.DataFrame, sensitive_feature: str, model: Any) -> pd.DataFrame:
+    """Remove the sensitive column, unless the model was trained with it."""
+    names, expected_n = _get_inner_feature_schema(getattr(model, '_model', model))
+    if names is not None:
+        used = sensitive_feature in names
+    else:  # only a column count is known: keep it if the model needs every column
+        used = expected_n is not None and df.shape[1] <= expected_n
+    return df if used else df.drop(columns=[sensitive_feature], errors='ignore')
+
+
+def _encode_target(y: pd.Series, model: Any) -> np.ndarray:
+    """Turn the target column into the labels the model predicts."""
+    if pd.api.types.is_numeric_dtype(y):
+        return y.to_numpy()
+    text = y.astype(str).str.strip()
+    classes = getattr(model, 'classes', None)
+    if classes is not None and not np.issubdtype(np.asarray(classes).dtype, np.number):
+        return text.to_numpy()
+    mapping = getattr(model, 'category_mappings', {}).get(y.name)
+    if mapping:
+        encoded = text.map({str(k).strip(): v for k, v in mapping.items()})
+    else:
+        # Same positive-label rule as the fairness validation
+        encoded = is_positive_label(text).astype(int)
+        if encoded.nunique() != 2 or (classes is not None and len(classes) > 2):
+            encoded = pd.Series([None])
+    if encoded.isna().any():
+        raise ValueError(
+            f"Cannot match text labels {sorted(text.unique())[:10]} in target column '{y.name}' to the "
+            "model's numeric classes. Encode the target column the way the model was trained (e.g. 0/1)."
+        )
+    return encoded.to_numpy()
+
+
+def _prepare_transparency_inputs(df: pd.DataFrame, target_column: str, model: Any):
+    """Return (numeric features, target, model, categories) for SHAP, LIME and metrics."""
+    df = df.dropna(subset=[target_column])
+    y = _encode_target(df[target_column], model)
+    X = encode_text_features(df.drop(columns=[target_column]), model)
+    X = _align_features_to_model(X, model, context="transparency", allow_missing_fill=True)
+
+    categories: Dict[int, list] = {}
+    for i, col in enumerate(X.columns):
+        if not pd.api.types.is_numeric_dtype(X[col]):
+            codes = pd.Categorical(X[col])
+            categories[i] = list(codes.categories)
+            X[col] = codes.codes
+    if categories:
+        model = _RawTextModel(model, X.columns.tolist(), categories)
+    return X.astype(float), y, model, categories
+
+
+def _held_out_metrics(model_record: Any) -> Optional[Dict[str, Any]]:
+    """Test-set metrics that train.py saved for a built-in model, if any."""
+    meta = model_record.model_metadata or {}
+    if not meta.get("benchmark"):
+        return None
+    try:
+        saved = json.loads((_BENCHMARK_MODELS_SOURCE / "model_metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        logger.warning(f"Could not read built-in model metrics: {e}")
+        return None
+    return saved.get(meta.get("model_key"), {}).get("test_metrics")
+
+
 # Core async validation functions (can be called directly or from Celery tasks)
 async def _run_fairness_validation_async(
     db: AsyncSession,
@@ -368,22 +473,18 @@ async def _run_fairness_validation_async(
             logger.warning("⚠️ This mode checks if predictions are INTERNALLY FAIR, not if they match actual outcomes")
             logger.warning("⚠️ Results may be inaccurate without ground truth comparison")
             
-            # Prepare features (all columns except sensitive feature)
-            X = df.drop(columns=[sensitive_feature] if sensitive_feature in df.columns else [])
             sensitive = df[sensitive_feature].values
-            
-            logger.info(f"Features before encoding: {list(X.columns)}")
-            logger.info(f"X shape before encoding: {X.shape}")
-            
-            # Handle non-numeric features
-            for col in X.select_dtypes(include=['object']).columns:
-                X[col] = pd.factorize(X[col])[0]
-            
-            logger.info(f"X shape after encoding: {X.shape}")
             
             # Load model and get predictions (self-heals missing benchmark files)
             model = UniversalModelLoader.load(_resolve_model_file_path(model_record))
             logger.info(f"Model loaded: {type(model).__name__}, wrapper type: {model.model_type}")
+            
+            # Keep the sensitive column only if the model uses it
+            X = _drop_sensitive_if_unused(df, sensitive_feature, model)
+            
+            # Handle non-numeric features
+            X = encode_text_features(X, model)
+            logger.info(f"X shape after encoding: {X.shape}")
             
             # Feature matching (resilient mode: fill missing with zeros, drop extras)
             X = _align_features_to_model(X, model, context="fairness(prediction-only)", allow_missing_fill=True)
@@ -411,7 +512,7 @@ async def _run_fairness_validation_async(
             # Encode target column to binary (0/1)
             if y_true_raw.dtype == 'object' or y_true_raw.dtype.name == 'category':
                 logger.info(f"Target column unique values: {y_true_raw.unique()}")
-                y_true = (y_true_raw.astype(str).str.contains('>|high|yes|true|1|approved', case=False, regex=True)).astype(int)
+                y_true = is_positive_label(y_true_raw).astype(int)
                 logger.info(f"Encoded target to binary: {dict(zip(y_true_raw.unique(), [y_true[y_true_raw == val].iloc[0] if len(y_true[y_true_raw == val]) > 0 else None for val in y_true_raw.unique()]))}")
             else:
                 y_true = y_true_raw.values
@@ -419,15 +520,13 @@ async def _run_fairness_validation_async(
             logger.info(f"Features before encoding: {list(X.columns)}")
             logger.info(f"X shape before encoding: {X.shape}")
             
-            # Handle non-numeric features
-            for col in X.select_dtypes(include=['object']).columns:
-                X[col] = pd.factorize(X[col])[0]
-            
-            logger.info(f"X shape after encoding: {X.shape}")
-            
             # Load model (self-heals missing benchmark files)
             model = UniversalModelLoader.load(_resolve_model_file_path(model_record))
             logger.info(f"Model loaded: {type(model).__name__}, wrapper type: {model.model_type}")
+            
+            # Handle non-numeric features
+            X = encode_text_features(X, model)
+            logger.info(f"X shape after encoding: {X.shape}")
             
             # Feature matching (resilient mode: fill missing with zeros, drop extras)
             X = _align_features_to_model(X, model, context="fairness", allow_missing_fill=True)
@@ -796,31 +895,19 @@ async def _run_transparency_validation_async(
             )
         
         # Prepare data
-        X = df.drop(columns=[target_column])
-        y = df[target_column]
-        
-        for col in X.select_dtypes(include=['object']).columns:
-            X[col] = pd.factorize(X[col])[0]
-
-        # Align to model feature schema (drop extras / reorder / validate missing)
-        X = _align_features_to_model(X, model, context="transparency", allow_missing_fill=True)
+        X, y_values, model, categories = _prepare_transparency_inputs(df, target_column, model)
         feature_names = X.columns.tolist()
-        
-        # Encode target if it's categorical
-        if y.dtype == 'object':
-            y, _ = pd.factorize(y)
-        
         X_values = X.values
-        y_values = np.array(y)
         
         if progress_callback:
             progress_callback(50, "Sampling data")
         validation.progress = 50
         await db.commit()
         
-        # Sample for performance
+        # Small sample for SHAP/LIME only (performance)
+        rng = np.random.default_rng(RANDOM_SEED)
         sample_size = min(sample_size, len(X_values))
-        indices = np.random.choice(len(X_values), sample_size, replace=False)
+        indices = rng.choice(len(X_values), sample_size, replace=False)
         X_sample = X_values[indices]
         y_sample = y_values[indices]
         
@@ -833,24 +920,31 @@ async def _run_transparency_validation_async(
         engine = ExplainabilityEngine(
             model=model,
             X_train=X_sample,
-            feature_names=feature_names
+            feature_names=feature_names,
+            categorical_names=categories
         )
         
         # Get global explanations
         global_exp = engine.explain_global_shap(X_sample)
         
-        # Generate model card with proper parameters
+        # Model card metrics: saved held-out test metrics for built-in models,
+        # otherwise all uploaded rows (never the SHAP sample)
+        held_out = _held_out_metrics(model_record)
         additional_info = {
             "model_name": model_record.name,
             "model_version": model_record.version,
             "intended_use": "Classification",
             "training_data_description": f"{dataset_record.name} ({dataset_record.row_count} samples)",
-            "evaluation_data_description": f"{sample_size} samples"
+            "evaluation_data_description": (
+                f"{held_out['n_samples']} held-out test samples" if held_out
+                else f"{len(X_values)} uploaded rows (not a held-out test)"
+            )
         }
         model_card = engine.generate_model_card(
-            X_test=X_sample,
-            y_test=y_sample,
-            additional_info=additional_info
+            X_test=X_values,
+            y_test=y_values,
+            additional_info=additional_info,
+            held_out_metrics=held_out
         )
         
         # Build importance dictionary from SHAP results
@@ -895,7 +989,7 @@ async def _run_transparency_validation_async(
         sample_predictions = []
         transparency_warning: Optional[str] = None
         num_samples = min(5, len(X_sample))  # Get 5 example predictions
-        sample_indices = np.random.choice(len(X_sample), num_samples, replace=False).tolist()
+        sample_indices = rng.choice(len(X_sample), num_samples, replace=False).tolist()
         
         try:
             # Get local explanations for all samples at once
@@ -910,8 +1004,11 @@ async def _run_transparency_validation_async(
                 for feature_name, shap_value in local_exp.feature_contributions.items():
                     feature_idx = feature_names.index(feature_name) if feature_name in feature_names else -1
                     if feature_idx >= 0:
+                        value = float(X_sample[idx][feature_idx])
+                        if feature_idx in categories:  # show the text, not its internal code
+                            value = str(categories[feature_idx][int(value)]) if value >= 0 else "missing"
                         contributions[feature_name] = {
-                            "value": float(X_sample[idx][feature_idx]),
+                            "value": value,
                             "shap_contribution": float(shap_value)
                         }
                 
@@ -969,7 +1066,10 @@ async def _run_transparency_validation_async(
             logger.info(f"✅ Explanation fidelity = {explanation_fidelity:.4f}")
 
             # Save LIME artifacts to MLflow
-            tracker.log_dict({"lime_explanations": lime_explanations_serialized}, "lime_explanations.json")
+            tracker.log_dict({
+                "lime_explanations": lime_explanations_serialized,
+                "explanation_fidelity": explanation_fidelity,
+            }, "lime_explanations.json")
             tracker.log_metrics({"explanation_fidelity": explanation_fidelity})
         except Exception as e:
             logger.warning(f"⚠️ LIME / fidelity computation failed (non-fatal): {e}", exc_info=True)
@@ -1218,6 +1318,7 @@ async def _run_privacy_validation_async(
                 raise ValueError("l-diversity selected but quasi_identifiers were not provided")
             if not sensitive_attribute:
                 raise ValueError("l-diversity selected but sensitive_attribute was not provided")
+            ensure_sensitive_not_quasi(quasi_identifiers, sensitive_attribute)
             requirements['l_diversity'] = {
                 'l': l_diversity_l,
                 'quasi_identifiers': quasi_identifiers,
@@ -1234,7 +1335,7 @@ async def _run_privacy_validation_async(
         
         # Run core validation (PII / k-anonymity / l-diversity)
         if requirements:
-            report = validator.validate(requirements)
+            report = validator.validate({'pii_detection': False, **requirements})
         else:
             # No core checks selected, build an empty report
             from app.validators.privacy_validator import PrivacyReport
@@ -1243,10 +1344,12 @@ async def _run_privacy_validation_async(
                 overall_passed=True, recommendations=[]
             )
 
-        # ── Differential Privacy check (opt-in) ──────────────────────
+        # ── Estimated privacy risk score, a heuristic (opt-in) ──────────────────────
         dp_result = None
         if 'differential_privacy' in checks:
-            from app.validators.differential_privacy import DifferentialPrivacyChecker
+            from app.validators.differential_privacy import (
+                DifferentialPrivacyChecker, HEURISTIC_LABEL, HEURISTIC_NOTE
+            )
             if not quasi_identifiers:
                 raise ValueError("differential_privacy selected but quasi_identifiers were not provided")
             dp_checker = DifferentialPrivacyChecker(df)
@@ -1258,8 +1361,9 @@ async def _run_privacy_validation_async(
             if not dp_result.budget_satisfied:
                 report.overall_passed = False
                 report.recommendations.append(
-                    f"Differential Privacy budget EXCEEDED (ε={dp_result.measured_epsilon:.4f}, target={dp_target_epsilon}). "
-                    "Consider applying Laplace noise or reducing quasi-identifier resolution."
+                    f"{HEURISTIC_LABEL} is above the target "
+                    f"({dp_result.measured_epsilon:.4f}, target={dp_target_epsilon}). "
+                    f"Consider reducing quasi-identifier resolution. {HEURISTIC_NOTE}"
                 )
             logger.info("DP check completed: ε=%.4f satisfied=%s", dp_result.measured_epsilon, dp_result.budget_satisfied)
 
@@ -1301,8 +1405,8 @@ async def _run_privacy_validation_async(
         # Count PII detection
         if 'pii_detection' in checks:
             total_checks += 1
-            pii_count = len([r for r in report.pii_results if r.is_pii])
-            if pii_count > 0:
+            # No results at all means the check crashed, which is not a pass
+            if not report.pii_results or any(r.is_pii for r in report.pii_results):
                 failed_checks += 1
         
         # Count k-anonymity
@@ -1366,7 +1470,7 @@ async def _run_privacy_validation_async(
                 metric_name="PII Detection",
                 metric_value=float(len(pii_flagged)),
                 threshold=0.0,
-                passed=len(pii_flagged) == 0,
+                passed=bool(report.pii_results) and not pii_flagged,
                 details={"flagged_columns": [r.column_name for r in pii_flagged]}
             ))
             
@@ -1394,12 +1498,12 @@ async def _run_privacy_validation_async(
                 details=report.l_diversity.to_dict()
             ))
             
-        # 4. Differential Privacy
+        # 4. Estimated privacy risk score (heuristic)
         if dp_result:
             privacy_val_results.append(ValidationResult(
                 validation_id=UUID(validation_id),
                 principle="privacy",
-                metric_name="Differential Privacy",
+                metric_name=HEURISTIC_LABEL,
                 metric_value=float(dp_result.measured_epsilon),
                 threshold=float(dp_target_epsilon),
                 passed=dp_result.budget_satisfied,
@@ -1458,7 +1562,7 @@ async def _run_privacy_validation_async(
             "validation_id": validation_id,
             "status": "completed",
             "overall_passed": report.overall_passed,
-            "pii_detected": pii_list,
+            "pii_detected": pii_list if report.pii_results else None,  # None = no result
             "k_anonymity": report.k_anonymity.to_dict() if report.k_anonymity else None,
             "k_anonymity_configs": [k.to_dict() for k in report.k_anonymity_configs] if report.k_anonymity_configs else None,
             "l_diversity": report.l_diversity.to_dict() if report.l_diversity else None,

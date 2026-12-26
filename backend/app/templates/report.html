@@ -68,12 +68,20 @@
   <section>
     <h2>Executive Summary</h2>
     <p>{{ executive_summary }}</p>
+    <table>
+      <thead><tr><th>Requirement ID</th><th>Principle</th><th>Status</th></tr></thead>
+      <tbody>
+        {% for principle, code in requirement_ids.items() %}
+        <tr><td>{{ code }}</td><td>{{ principle | capitalize }}</td><td>{{ principle_statuses[principle] }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
   </section>
 
   <!-- Fairness -->
   {% if fairness_results %}
   <section>
-    <h2>Fairness Validation</h2>
+    <h2>{{ requirement_ids.fairness }} Fairness Validation</h2>
     <table>
       <thead>
         <tr><th>Metric</th><th>Value</th><th>Threshold</th><th>Status</th></tr>
@@ -95,7 +103,7 @@
   <!-- Transparency -->
   {% if feature_importance %}
   <section>
-    <h2>Transparency — Feature Importance (SHAP)</h2>
+    <h2>{{ requirement_ids.transparency }} Transparency — Feature Importance (SHAP)</h2>
     <table>
       <thead><tr><th>Feature</th><th>Importance</th></tr></thead>
       <tbody>
@@ -104,6 +112,12 @@
         {% endfor %}
       </tbody>
     </table>
+    {% if model_card and model_card.performance_metrics %}
+    <div class="card" style="margin-top:1rem;">
+      <strong>Model performance{% if model_card.metrics_source %} ({{ model_card.metrics_source }}){% endif %}:</strong>
+      {% for name, value in model_card.performance_metrics.items() %}{{ name }} {{ "%.1f"|format(value * 100) }}%{{ ", " if not loop.last }}{% endfor %}
+    </div>
+    {% endif %}
     {% if explanation_fidelity is not none %}
     <div class="card" style="margin-top:1rem;">
       <strong>Explanation Fidelity:</strong> {{ "%.4f"|format(explanation_fidelity) }}
@@ -115,7 +129,7 @@
   <!-- Privacy -->
   {% if privacy_report %}
   <section>
-    <h2>Privacy Validation</h2>
+    <h2>{{ requirement_ids.privacy }} Privacy Validation</h2>
     {% if privacy_report.pii_results %}
     <h3 style="font-size:1rem; margin-top:.5rem;">PII Detection</h3>
     <table>
@@ -156,12 +170,13 @@
 
     {% if privacy_report.differential_privacy %}
     <div class="card">
-      <strong>Differential Privacy:</strong>
-      ε = {{ "%.4f"|format(privacy_report.differential_privacy.measured_epsilon) }}
+      <strong>{{ heuristic_label }}:</strong>
+      {{ "%.4f"|format(privacy_report.differential_privacy.measured_epsilon) }}
       (target = {{ privacy_report.differential_privacy.target_epsilon }})
       <span class="badge {{ 'badge-pass' if privacy_report.differential_privacy.budget_satisfied else 'badge-fail' }}">
-        {{ 'DP Budget: SATISFIED' if privacy_report.differential_privacy.budget_satisfied else 'DP Budget: EXCEEDED' }}
+        {{ 'WITHIN TARGET' if privacy_report.differential_privacy.budget_satisfied else 'ABOVE TARGET' }}
       </span>
+      <br><small>{{ heuristic_note }}</small>
     </div>
     {% endif %}
 

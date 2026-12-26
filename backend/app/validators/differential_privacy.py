@@ -1,9 +1,9 @@
 """
-Differential Privacy Checker for EthicScan AI.
+Estimated Privacy Risk Score (heuristic) for EthicScan AI.
 
-Measures ε-sensitivity of a dataset based on quasi-identifier columns,
-optionally applies Laplace noise to achieve a target ε budget, and
-reports whether the resulting ε satisfies the user-set budget.
+Estimates an ε-like risk score from the spread of quasi-identifier columns
+and compares it with a user-set target. This is a rough heuristic. It does
+NOT provide or verify formal differential privacy.
 """
 
 import logging
@@ -14,6 +14,9 @@ import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+HEURISTIC_LABEL = "Estimated Privacy Risk Score (heuristic)"
+HEURISTIC_NOTE = "This is a rough estimate, not a formal privacy guarantee."
 
 
 @dataclass
@@ -116,13 +119,13 @@ class DifferentialPrivacyChecker:
             }
             result.details["message"] = (
                 f"Laplace noise applied to {len(quasi_identifiers)} column(s). "
-                f"Post-noise ε ≈ {round(noised_eps, 6)}."
+                f"Estimated score after noise: {round(noised_eps, 6)}. {HEURISTIC_NOTE}"
             )
         else:
             result.details["message"] = (
-                f"Measured ε = {round(measured_epsilon, 6)} "
+                f"Estimated score = {round(measured_epsilon, 6)} "
                 f"(target = {target_epsilon}). "
-                f"{'Budget SATISFIED.' if budget_satisfied else 'Budget EXCEEDED.'}"
+                f"{'Within target.' if budget_satisfied else 'Above target.'} {HEURISTIC_NOTE}"
             )
 
         logger.info(

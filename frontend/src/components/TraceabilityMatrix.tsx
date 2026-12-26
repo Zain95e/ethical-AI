@@ -9,6 +9,7 @@
  *  - CSV export
  */
 
+import { withRequirementCode } from '../utils/requirementCodes';
 import { useState, useMemo } from 'react';
 import {
     Box,
@@ -179,7 +180,7 @@ function TraceRow({
                             </Typography>
                             <Chip
                                 size="small"
-                                label={trace.requirement.principle}
+                                label={withRequirementCode(trace.requirement.principle)}
                                 color={principleChipColor(trace.requirement.principle)}
                                 sx={{ mt: 0.5 }}
                             />
@@ -254,7 +255,7 @@ function TraceRow({
                                             <TableCell>
                                                 <Chip
                                                     size="small"
-                                                    label={r.principle}
+                                                    label={withRequirementCode(r.principle)}
                                                     color={principleChipColor(r.principle)}
                                                     variant="outlined"
                                                 />
@@ -321,7 +322,7 @@ export default function TraceabilityMatrix({ traces, loading, onViewRootCause }:
                 const s = search.toLowerCase();
                 const haystack = [
                     t.requirement?.name,
-                    t.requirement?.principle,
+                    withRequirementCode(t.requirement?.principle ?? t.unlinked_principle ?? ''),
                     t.dataset?.name,
                     t.model?.name,
                 ]
@@ -350,7 +351,7 @@ export default function TraceabilityMatrix({ traces, loading, onViewRootCause }:
             const results = t.validation?.results ?? [];
             return [
                 t.requirement?.name ?? '',
-                t.requirement?.principle ?? t.unlinked_principle ?? '',
+                withRequirementCode(t.requirement?.principle ?? t.unlinked_principle ?? ''),
                 t.dataset?.name ?? '',
                 t.model?.name ?? '',
                 results.filter((r) => r.passed).length,

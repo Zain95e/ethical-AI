@@ -10,12 +10,12 @@ import logging
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.project import Project
-from app.models.requirement import Requirement
+from app.models.requirement import Requirement, REQUIREMENT_CODES
 from app.models.validation import Validation, ValidationResult, ValidationStatus
 from app.models.validation_suite import ValidationSuite
 from app.models.ml_model import MLModel
@@ -49,15 +49,19 @@ class TraceabilityService:
         )
         requirements = req_result.scalars().all()
 
-        # 2. Fetch all validation suites for this project (via model → project)
+        # 2. Fetch all validation suites for this project (dataset-only suites have no model)
         suite_result = await db.execute(
             select(ValidationSuite)
-            .join(MLModel, ValidationSuite.model_id == MLModel.id)
+            .outerjoin(MLModel, ValidationSuite.model_id == MLModel.id)
+            .outerjoin(Dataset, ValidationSuite.dataset_id == Dataset.id)
             .options(
                 selectinload(ValidationSuite.model),
                 selectinload(ValidationSuite.dataset),
             )
-            .where(MLModel.project_id == project_id)
+            .where(or_(
+                MLModel.project_id == project_id,
+                and_(ValidationSuite.model_id.is_(None), Dataset.project_id == project_id),
+            ))
             .order_by(ValidationSuite.created_at.desc())
         )
         suites = suite_result.scalars().all()
@@ -90,9 +94,10 @@ class TraceabilityService:
         # Fetch all validations for this project
         val_result = await db.execute(
             select(Validation)
-            .where(
-                Validation.model_id.in_(model_ids) if model_ids else Validation.id.is_(None)
-            )
+            .where(or_(
+                Validation.model_id.in_(model_ids),
+                and_(Validation.model_id.is_(None), Validation.dataset_id.in_(dataset_ids)),
+            ))
             .order_by(Validation.created_at.desc())
         )
         all_validations = val_result.scalars().all()
@@ -263,14 +268,14 @@ class TraceabilityService:
             overall_passed = all(r.passed for r in results) if results else None
 
             # Fetch model/dataset names
-            model = await db.get(MLModel, v.model_id)
+            model = await db.get(MLModel, v.model_id) if v.model_id else None
             dataset = await db.get(Dataset, v.dataset_id)
 
             history.append({
                 "validation_id": str(v.id),
                 "status": v.status if isinstance(v.status, str) else v.status.value,
                 "overall_passed": overall_passed,
-                "model_name": model.name if model else "Unknown",
+                "model_name": model.name if model else ("Unknown" if v.model_id else "No model (dataset only)"),
                 "dataset_name": dataset.name if dataset else "Unknown",
                 "behavior_pattern": v.behavior_pattern,
                 "affected_groups": v.affected_groups,
@@ -535,6 +540,7 @@ class TraceabilityService:
     def _serialize_requirement(req: Requirement) -> Dict[str, Any]:
         return {
             "id": str(req.id),
+            "code": REQUIREMENT_CODES.get(req.principle),
             "name": req.name,
             "principle": req.principle if isinstance(req.principle, str) else req.principle.value,
             "description": req.description,

@@ -85,7 +85,7 @@ def demo_privacy_validation():
     print(f"   Total groups: {k_result.total_groups}")
     
     if not k_result.satisfies_k and k_result.violating_groups:
-        print(f"   Violating groups: {len(k_result.violating_groups)}")
+        print(f"   Violating groups: {k_result.violating_groups_count}")
         print(f"   Example: {k_result.violating_groups[0]}")
     
     # Step 4: l-Diversity Check

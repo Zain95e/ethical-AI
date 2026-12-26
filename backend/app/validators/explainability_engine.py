@@ -27,6 +27,8 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+RANDOM_SEED = 42
+
 # Suppress warnings from SHAP/LIME
 warnings.filterwarnings('ignore', category=UserWarning)
 
@@ -146,7 +148,8 @@ class ExplainabilityEngine:
         feature_names: Optional[List[str]] = None,
         class_names: Optional[List[str]] = None,
         model_name: str = "Unknown Model",
-        model_description: str = ""
+        model_description: str = "",
+        categorical_names: Optional[Dict[int, List[str]]] = None
     ):
         """
         Initialize the explainability engine.
@@ -158,6 +161,7 @@ class ExplainabilityEngine:
             class_names: Names of classes for classification
             model_name: Name of the model for documentation
             model_description: Description of what the model does
+            categorical_names: For integer-coded text columns, column index -> category labels
         """
         self.model = model
         self.X_train = np.asarray(X_train)
@@ -172,6 +176,8 @@ class ExplainabilityEngine:
         self.class_names = class_names or ["Class 0", "Class 1"]
         self.model_name = model_name
         self.model_description = model_description
+        self.categorical_names = categorical_names or {}
+        self._rng = np.random.default_rng(RANDOM_SEED)
         
         # SHAP explainer (lazy initialization)
         self._shap_explainer = None
@@ -186,6 +192,29 @@ class ExplainabilityEngine:
         else:
             return self.model.predict
     
+    def _predicted_class_index(self, pred: Any, proba: np.ndarray) -> int:
+        """Column of predict_proba that belongs to the predicted label."""
+        classes = getattr(self.model, 'classes', None)
+        if classes is None:
+            classes = getattr(self.model, 'classes_', None)
+        if classes is not None and len(classes) == len(proba):
+            matches = np.flatnonzero(np.asarray(classes) == pred)
+            if len(matches):
+                return int(matches[0])
+        return int(np.argmax(proba))
+    
+    def _lime_explainer(self) -> Any:
+        from lime.lime_tabular import LimeTabularExplainer
+        return LimeTabularExplainer(
+            training_data=self.X_train,
+            feature_names=self.feature_names,
+            class_names=self.class_names,
+            categorical_features=list(self.categorical_names) or None,
+            categorical_names=self.categorical_names or None,
+            mode='classification',
+            random_state=RANDOM_SEED
+        )
+    
     def _init_shap_explainer(self, background_samples: int = 100) -> None:
         """Initialize SHAP KernelExplainer with background data."""
         try:
@@ -193,7 +222,7 @@ class ExplainabilityEngine:
             
             # Sample background data if training set is large
             if len(self.X_train) > background_samples:
-                indices = np.random.choice(
+                indices = self._rng.choice(
                     len(self.X_train), 
                     background_samples, 
                     replace=False
@@ -235,7 +264,7 @@ class ExplainabilityEngine:
         
         # Sample if data is too large
         if len(X) > max_samples:
-            indices = np.random.choice(len(X), max_samples, replace=False)
+            indices = self._rng.choice(len(X), max_samples, replace=False)
             X_sample = X[indices]
         else:
             X_sample = X
@@ -322,44 +351,35 @@ class ExplainabilityEngine:
             # Compute SHAP values for this instance
             shap_values = self._shap_explainer.shap_values(instance)
             
-            # Handle multi-output
-            if isinstance(shap_values, list):
-                values = shap_values[1][0] if len(shap_values) > 1 else shap_values[0][0]
-            else:
-                values = shap_values[0]
-            
-            # Get prediction
+            # Get prediction and the probability of the predicted class
             pred = self.model.predict(instance)[0]
-            
-            # Get probability
+            class_idx = 0
             if hasattr(self.model, 'predict_proba'):
                 prob = self.model.predict_proba(instance)[0]
-                pred_prob = prob[1] if len(prob) > 1 else prob[0]
+                class_idx = self._predicted_class_index(pred, prob)
+                pred_prob = prob[class_idx]
             else:
                 pred_prob = float(pred)
             
-            # Create feature contribution dict
-            # FIX: Handle cases where SHAP values might be arrays instead of scalars
-            contributions = {}
-            for name, value in zip(self.feature_names, values):
-                try:
-                    # If it's an array, take the first element; otherwise use as-is
-                    if isinstance(value, np.ndarray):
-                        contributions[name] = float(value.item() if value.size == 1 else value[0])
-                    else:
-                        contributions[name] = float(value)
-                except (TypeError, ValueError) as e:
-                    logger.warning(f"Could not convert SHAP value for {name}: {e}, using 0.0")
-                    contributions[name] = 0.0
+            # SHAP values and base value must both belong to the predicted class
+            if isinstance(shap_values, list):  # old SHAP: one array per class
+                values = shap_values[class_idx][0]
+            elif np.ndim(shap_values) == 3:  # new SHAP: (samples, features, classes)
+                values = shap_values[0, :, class_idx]
+            else:
+                values = shap_values[0]
+            base_value = np.atleast_1d(self._shap_explainer.expected_value)[class_idx]
+            
+            contributions = {
+                name: float(value) for name, value in zip(self.feature_names, values)
+            }
             
             explanations.append(LocalExplanation(
                 instance_index=idx,
                 prediction=int(pred),
                 prediction_probability=float(pred_prob),
                 feature_contributions=contributions,
-                base_value=float(self._shap_explainer.expected_value[1] 
-                               if isinstance(self._shap_explainer.expected_value, (list, np.ndarray))
-                               else self._shap_explainer.expected_value),
+                base_value=float(base_value),
                 explanation_type="shap"
             ))
         
@@ -386,17 +406,9 @@ class ExplainabilityEngine:
             List of LocalExplanation objects
         """
         try:
-            from lime.lime_tabular import LimeTabularExplainer
+            explainer = self._lime_explainer()
         except ImportError:
             raise ImportError("LIME is required. Install with: pip install lime")
-        
-        # Initialize LIME explainer
-        explainer = LimeTabularExplainer(
-            training_data=self.X_train,
-            feature_names=self.feature_names,
-            class_names=self.class_names,
-            mode='classification'
-        )
         
         if instance_indices is None:
             instance_indices = list(range(len(X)))
@@ -406,34 +418,29 @@ class ExplainabilityEngine:
         for idx in instance_indices:
             instance = X[idx]
             
-            # Generate LIME explanation
-            exp = explainer.explain_instance(
-                instance,
-                self._get_predict_fn(),
-                num_features=num_features,
-                top_labels=1
-            )
-            
-            # Get prediction
+            # Get prediction and the probability of the predicted class
             pred = self.model.predict(instance.reshape(1, -1))[0]
-            
-            # Get probability
+            class_idx = 0
             if hasattr(self.model, 'predict_proba'):
                 prob = self.model.predict_proba(instance.reshape(1, -1))[0]
-                pred_prob = prob[1] if len(prob) > 1 else prob[0]
+                class_idx = self._predicted_class_index(pred, prob)
+                pred_prob = prob[class_idx]
             else:
                 pred_prob = float(pred)
             
-            # Extract feature contributions
-            label = exp.available_labels()[0]
-            contributions = {}
-            for feature, weight in exp.as_list(label=label):
-                # Parse feature name from LIME format (e.g., "age > 30")
-                # Extract the base feature name
-                for name in self.feature_names:
-                    if name in feature:
-                        contributions[name] = float(weight)
-                        break
+            # Explain the predicted class
+            exp = explainer.explain_instance(
+                instance,
+                self._get_predict_fn(),
+                labels=(class_idx,),
+                num_features=num_features
+            )
+            
+            # as_map() gives feature indexes, so similar names cannot clash
+            contributions = {
+                self.feature_names[feature_idx]: float(weight)
+                for feature_idx, weight in exp.as_map()[class_idx]
+            }
             
             explanations.append(LocalExplanation(
                 instance_index=idx,
@@ -468,23 +475,16 @@ class ExplainabilityEngine:
             Fidelity score in [0, 1]
         """
         try:
-            from lime.lime_tabular import LimeTabularExplainer
+            explainer = self._lime_explainer()
         except ImportError:
             logger.warning("LIME not installed – returning fidelity 0.0")
             return 0.0
-
-        explainer = LimeTabularExplainer(
-            training_data=self.X_train,
-            feature_names=self.feature_names,
-            class_names=self.class_names,
-            mode='classification'
-        )
 
         predict_fn = self._get_predict_fn()
 
         if instance_indices is None:
             n = min(20, len(X))
-            instance_indices = np.random.choice(len(X), n, replace=False).tolist()
+            instance_indices = self._rng.choice(len(X), n, replace=False).tolist()
 
         diffs: List[float] = []
         for idx in instance_indices:
@@ -516,7 +516,8 @@ class ExplainabilityEngine:
         self,
         X_test: np.ndarray,
         y_test: np.ndarray,
-        additional_info: Optional[Dict[str, Any]] = None
+        additional_info: Optional[Dict[str, Any]] = None,
+        held_out_metrics: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Generate a model card documenting the model's characteristics.
@@ -528,29 +529,35 @@ class ExplainabilityEngine:
             X_test: Test features
             y_test: Test labels
             additional_info: Additional metadata to include
+            held_out_metrics: Metrics saved at training time (accuracy, precision,
+                recall, f1_score, n_samples). Used instead of scoring X_test.
             
         Returns:
             Model card as dictionary
         """
         from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
         
-        # Get predictions
-        y_pred = self.model.predict(X_test)
-        
-        # Calculate metrics
-        metrics = {
-            "accuracy": float(accuracy_score(y_test, y_pred)),
-            "precision": float(precision_score(y_test, y_pred, average='weighted', zero_division=0)),
-            "recall": float(recall_score(y_test, y_pred, average='weighted', zero_division=0)),
-            "f1_score": float(f1_score(y_test, y_pred, average='weighted', zero_division=0))
-        }
+        if held_out_metrics:
+            metrics = {k: held_out_metrics[k] for k in ("accuracy", "precision", "recall", "f1_score")}
+            metrics_source = "held-out test set"
+            n_evaluated = held_out_metrics["n_samples"]
+        else:
+            y_pred = self.model.predict(X_test)
+            metrics = {
+                "accuracy": float(accuracy_score(y_test, y_pred)),
+                "precision": float(precision_score(y_test, y_pred, average='weighted', zero_division=0)),
+                "recall": float(recall_score(y_test, y_pred, average='weighted', zero_division=0)),
+                "f1_score": float(f1_score(y_test, y_pred, average='weighted', zero_division=0))
+            }
+            metrics_source = "uploaded data, not a held-out test"
+            n_evaluated = len(X_test)
         
         # Build model card
         model_card = {
             "model_details": {
                 "name": self.model_name,
                 "description": self.model_description,
-                "model_type": type(self.model).__name__,
+                "model_type": type(getattr(self.model, 'raw_model', self.model)).__name__,
                 "n_features": self.n_features,
                 "feature_names": self.feature_names,
                 "class_names": self.class_names
@@ -565,9 +572,10 @@ class ExplainabilityEngine:
                 "n_features": self.n_features
             },
             "evaluation_data": {
-                "n_samples": len(X_test)
+                "n_samples": n_evaluated
             },
             "performance_metrics": metrics,
+            "metrics_source": metrics_source,
             "ethical_considerations": {
                 "fairness_validated": False,
                 "transparency_validated": True,
@@ -814,7 +822,7 @@ class ExplainabilityEngine:
         global_exp = self.explain_global_shap(X_test)
         
         # Local explanations (sample instances)
-        indices = np.random.choice(len(X_test), min(n_local_samples, len(X_test)), replace=False)
+        indices = self._rng.choice(len(X_test), min(n_local_samples, len(X_test)), replace=False)
         local_exps = self.explain_local_shap(X_test, list(indices))
         
         # Generate model card

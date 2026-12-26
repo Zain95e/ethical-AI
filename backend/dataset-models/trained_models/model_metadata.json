@@ -19,7 +19,14 @@
     "positive_label": 1,
     "description": "Predicts whether an adult earns >$50K/year. Classic fairness benchmark for gender bias.",
     "domain": "Finance / Social Policy",
-    "model_type": "HistGradientBoostingClassifier (400 iter, lr=0.05, depth=6, balanced)"
+    "model_type": "HistGradientBoostingClassifier (400 iter, lr=0.05, depth=6, balanced)",
+    "test_metrics": {
+      "accuracy": 0.8268079226163059,
+      "precision": 0.8613912333391613,
+      "recall": 0.8268079226163059,
+      "f1_score": 0.8356012692944134,
+      "n_samples": 6513
+    }
   },
   "model_2_credit_rf": {
     "file": "trained_models/model_2_credit_rf.joblib",
@@ -54,7 +61,14 @@
     "positive_label": 1,
     "description": "Predicts credit card payment default using full 6-month payment history. Tests gender-based fairness.",
     "domain": "Banking / Credit Risk",
-    "model_type": "RandomForest (300 trees, depth=10, sqrt features, balanced)"
+    "model_type": "RandomForest (300 trees, depth=10, sqrt features, balanced)",
+    "test_metrics": {
+      "accuracy": 0.7731666666666667,
+      "precision": 0.7929681585775336,
+      "recall": 0.7731666666666667,
+      "f1_score": 0.7810309961415557,
+      "n_samples": 6000
+    }
   },
   "model_3_recidivism_logreg": {
     "file": "trained_models/model_3_recidivism_logreg.pkl",
@@ -72,7 +86,14 @@
     "positive_label": 1,
     "description": "Predicts 2-year recidivism using ProPublica COMPAS data. Tests racial bias in criminal justice.",
     "domain": "Criminal Justice",
-    "model_type": "Logistic Regression (ElasticNet, C=0.5, balanced)"
+    "model_type": "Logistic Regression (ElasticNet, C=0.5, balanced)",
+    "test_metrics": {
+      "accuracy": 0.6761133603238867,
+      "precision": 0.6749385526643757,
+      "recall": 0.6761133603238867,
+      "f1_score": 0.6748112809483949,
+      "n_samples": 1235
+    }
   },
   "model_4_heart_gbm": {
     "file": "trained_models/model_4_heart_gbm.pkl",
@@ -97,7 +118,14 @@
     "positive_label": 1,
     "description": "Detects heart disease presence. Tests sex and age disparities in medical diagnosis.",
     "domain": "Healthcare / Medical Diagnosis",
-    "model_type": "GradientBoosting (300 trees, depth=3, lr=0.05, subsample=0.8)"
+    "model_type": "GradientBoosting (300 trees, depth=3, lr=0.05, subsample=0.8)",
+    "test_metrics": {
+      "accuracy": 0.8166666666666667,
+      "precision": 0.8238151194672932,
+      "recall": 0.8166666666666667,
+      "f1_score": 0.8143222506393861,
+      "n_samples": 60
+    }
   },
   "model_5_attrition_mlp": {
     "file": "trained_models/model_5_attrition_mlp.pkl",
@@ -129,6 +157,13 @@
     "positive_label": 1,
     "description": "Predicts employee attrition using IBM HR data. Tests gender fairness in HR decisions.",
     "domain": "HR / People Analytics",
-    "model_type": "MLP (256\u2192128\u219264\u219232 ReLU, L2 alpha=0.01, adaptive LR, early stopping)"
+    "model_type": "MLP (256\u2192128\u219264\u219232 ReLU, L2 alpha=0.01, adaptive LR, early stopping)",
+    "test_metrics": {
+      "accuracy": 0.8673469387755102,
+      "precision": 0.8564221554254777,
+      "recall": 0.8673469387755102,
+      "f1_score": 0.8600014119926869,
+      "n_samples": 294
+    }
   }
 }

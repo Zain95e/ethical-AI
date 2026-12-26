@@ -286,22 +286,22 @@ export default function KnowledgeBasePage() {
                 />
 
                 <RuleBox
-                    title="Differential Privacy (The Noise Shield — Epsilon ε)"
-                    idea={'Adding carefully calculated random "noise" to data or query results so that the overall patterns remain visible but individual records cannot be reverse-engineered. The privacy budget is measured by epsilon (ε) — smaller ε = stronger privacy.'}
-                    analogy="Think of a blurred photo. You can see it's a forest (the trend), but you can't see individual leaves or insects (the people). Epsilon controls how blurry the photo is."
-                    example={'Instead of saying "Exactly 5 people have this disease", the noisy answer says "Between 3 and 7 people". A target ε of 1.0 is considered strong privacy. If the measured ε is 21.7, the data has very weak privacy protection and the check fails.'}
+                    title="Estimated Privacy Risk Score (heuristic)"
+                    idea="A rough estimate of how much the quasi-identifier columns could expose individuals, based on how widely their values spread. Lower is better. It is NOT differential privacy and it is not a formal privacy guarantee."
+                    analogy="Like a weather forecast: useful as an early warning, but it does not promise anything."
+                    example="With a target of 1.0, an estimated score of 21.7 is above the target, so the check fails. Use k-anonymity and l-diversity to look closer."
                     extra={
                         <TableContainer component={Paper} sx={{ mt: 1.5, bgcolor: 'rgba(255,255,255,0.02)' }}>
                             <Table size="small">
                                 <TableHead><TableRow>
-                                    <TableCell sx={{ fontWeight: 700 }}>Epsilon (ε)</TableCell>
-                                    <TableCell sx={{ fontWeight: 700 }}>Privacy Level</TableCell>
+                                    <TableCell sx={{ fontWeight: 700 }}>Score</TableCell>
+                                    <TableCell sx={{ fontWeight: 700 }}>Estimated Risk</TableCell>
                                     <TableCell sx={{ fontWeight: 700 }}>Meaning</TableCell>
                                 </TableRow></TableHead>
                                 <TableBody>
-                                    <TableRow><TableCell>0.1 – 1.0</TableCell><TableCell><InfoChip label="Strong" color="success" /></TableCell><TableCell>Very hard to identify anyone</TableCell></TableRow>
-                                    <TableRow><TableCell>1.0 – 5.0</TableCell><TableCell><InfoChip label="Moderate" color="warning" /></TableCell><TableCell>Some risk; acceptable for many uses</TableCell></TableRow>
-                                    <TableRow><TableCell>5.0+</TableCell><TableCell><InfoChip label="Weak" color="error" /></TableCell><TableCell>Easy to reverse-engineer individual records</TableCell></TableRow>
+                                    <TableRow><TableCell>0.1 – 1.0</TableCell><TableCell><InfoChip label="Low" color="success" /></TableCell><TableCell>Few warning signs in these columns</TableCell></TableRow>
+                                    <TableRow><TableCell>1.0 – 5.0</TableCell><TableCell><InfoChip label="Medium" color="warning" /></TableCell><TableCell>Review the quasi-identifiers</TableCell></TableRow>
+                                    <TableRow><TableCell>5.0+</TableCell><TableCell><InfoChip label="High" color="error" /></TableCell><TableCell>Generalize or remove quasi-identifiers</TableCell></TableRow>
                                 </TableBody>
                             </Table>
                         </TableContainer>

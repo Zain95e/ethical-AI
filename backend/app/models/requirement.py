@@ -27,6 +27,15 @@ class EthicalPrinciple(str, PyEnum):
     ACCOUNTABILITY = "accountability"
 
 
+# Fixed report IDs, derived from the principle (not stored in the database)
+REQUIREMENT_CODES = {
+    "fairness": "ER-01",
+    "transparency": "ER-02",
+    "privacy": "ER-03",
+    "accountability": "ER-04",
+}
+
+
 class RequirementStatus(str, PyEnum):
     """Status of a requirement definition."""
     DRAFT = "draft"

@@ -30,7 +30,7 @@ class TestSeedTemplates:
 
     async def test_seed_defaults(self, admin_client: AsyncClient):
         resp = await admin_client.post("/api/v1/templates/seed-defaults")
-        assert resp.status_code == 200
+        assert resp.status_code == 201
         data = resp.json()
         assert "seeded" in data or "message" in data
 

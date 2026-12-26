@@ -138,11 +138,15 @@ export default function PrivacyDetailPage() {
             <Card sx={{ mb: 3 }}>
                 <CardContent>
                     <Typography variant="h6" sx={{ mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
-                        {piiDetected.length === 0 ? <CheckIcon color="success" /> : <ErrorIcon color="error" />}
+                        {privacyData.pii_results?.length && piiDetected.length === 0 ? <CheckIcon color="success" /> : <ErrorIcon color="error" />}
                         PII Detection Results
                     </Typography>
                     
-                    {piiDetected.length === 0 ? (
+                    {!privacyData.pii_results?.length ? (
+                        <Alert severity="warning">
+                            No result: the PII check was not run or it failed.
+                        </Alert>
+                    ) : piiDetected.length === 0 ? (
                         <Alert severity="success">
                             ✓ No Personally Identifiable Information (PII) detected in the dataset
                         </Alert>
@@ -253,7 +257,7 @@ export default function PrivacyDetailPage() {
                                         <>
                                             <Divider sx={{ my: 2 }} />
                                             <Typography variant="subtitle2" color="error" sx={{ mb: 1 }}>
-                                                Sample Violating Groups (uniquely identifiable):
+                                                Showing {Math.min(5, cfg.violating_groups.length)} of {cfg.violating_groups_count} violating groups
                                             </Typography>
                                             <TableContainer component={Paper} variant="outlined" sx={{ maxHeight: 400 }}>
                                                 <Table size="small">
@@ -266,7 +270,7 @@ export default function PrivacyDetailPage() {
                                                         </TableRow>
                                                     </TableHead>
                                                     <TableBody>
-                                                        {cfg.violating_groups.slice(0, 10).map((group: any, idx: number) => (
+                                                        {cfg.violating_groups.slice(0, 5).map((group: any, idx: number) => (
                                                             <TableRow key={idx}>
                                                                 {cfg.quasi_identifiers.map((qi: string) => (
                                                                     <TableCell key={qi}>{String(group[qi])}</TableCell>
@@ -339,39 +343,42 @@ export default function PrivacyDetailPage() {
                 </Card>
             )}
 
-            {/* Differential Privacy Section */}
+            {/* Estimated privacy risk score (heuristic) */}
             {privacyData.differential_privacy && (
                 <Card sx={{ mb: 3 }}>
                     <CardContent>
                         <Typography variant="h6" sx={{ mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
                             {privacyData.differential_privacy.budget_satisfied ? <CheckIcon color="success" /> : <ErrorIcon color="error" />}
                             <FingerprintIcon />
-                            Differential Privacy (ε)
+                            Estimated Privacy Risk Score (heuristic)
                         </Typography>
+                        <Alert severity="info" sx={{ mb: 2 }}>
+                            This is a rough estimate, not a formal privacy guarantee.
+                        </Alert>
 
                         <Box sx={{ mb: 2 }}>
                             <Chip
-                                label={privacyData.differential_privacy.budget_satisfied ? 'BUDGET SATISFIED' : 'BUDGET EXCEEDED'}
+                                label={privacyData.differential_privacy.budget_satisfied ? 'WITHIN TARGET' : 'ABOVE TARGET'}
                                 color={privacyData.differential_privacy.budget_satisfied ? 'success' : 'error'}
                                 sx={{ mr: 2 }}
                             />
                             {privacyData.differential_privacy.noise_applied && (
-                                <Chip label="Noise Applied" color="info" variant="outlined" size="small" />
+                                <Chip label="Estimated With Noise" color="info" variant="outlined" size="small" />
                             )}
                         </Box>
 
                         <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 2, mb: 2 }}>
                             <Paper variant="outlined" sx={{ p: 2 }}>
-                                <Typography variant="caption" color="text.secondary">Measured ε</Typography>
+                                <Typography variant="caption" color="text.secondary">Estimated score</Typography>
                                 <Typography variant="h5">{privacyData.differential_privacy.measured_epsilon?.toFixed(4)}</Typography>
                             </Paper>
                             <Paper variant="outlined" sx={{ p: 2 }}>
-                                <Typography variant="caption" color="text.secondary">Target ε</Typography>
+                                <Typography variant="caption" color="text.secondary">Target score</Typography>
                                 <Typography variant="h5">{privacyData.differential_privacy.target_epsilon}</Typography>
                             </Paper>
                             <Paper variant="outlined" sx={{ p: 2 }}>
                                 <Typography variant="caption" color="text.secondary">
-                                    {privacyData.differential_privacy.noise_applied ? 'Post-Noise ε' : 'Status'}
+                                    {privacyData.differential_privacy.noise_applied ? 'Score after noise' : 'Status'}
                                 </Typography>
                                 <Typography variant="h5" color={privacyData.differential_privacy.budget_satisfied ? 'success.main' : 'error.main'}>
                                     {privacyData.differential_privacy.noise_applied

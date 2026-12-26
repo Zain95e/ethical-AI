@@ -40,6 +40,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
+    precision_score,
+    recall_score,
     roc_auc_score,
     classification_report,
 )
@@ -69,6 +71,13 @@ def evaluate(name, model, X_train, y_train, X_test, y_test):
     print(f"  Test AUC-ROC : {roc_auc_score(y_test, y_prob):.4f}")
     print(classification_report(y_test, y_pred,
                                 target_names=["0 (neg)", "1 (pos)"], zero_division=0))
+    return {
+        "accuracy": float(accuracy_score(y_test, y_pred)),
+        "precision": float(precision_score(y_test, y_pred, average="weighted", zero_division=0)),
+        "recall": float(recall_score(y_test, y_pred, average="weighted", zero_division=0)),
+        "f1_score": float(f1_score(y_test, y_pred, average="weighted", zero_division=0)),
+        "n_samples": len(y_test),
+    }
 
 
 def save_pkl(obj, path):
@@ -153,7 +162,7 @@ model1 = HistGradientBoostingClassifier(
     random_state=42,
 )
 model1.fit(X1_tr, y1_tr)
-evaluate("Adult Income — HistGradientBoosting", model1, X1_tr, y1_tr, X1_te, y1_te)
+test_metrics1 = evaluate("Adult Income — HistGradientBoosting", model1, X1_tr, y1_tr, X1_te, y1_te)
 
 save_joblib(model1, "trained_models/model_1_income_hgbm.joblib")
 save_processed(df1, FEAT1, "income_binary", "sex", "adult_income_processed.csv")
@@ -168,6 +177,7 @@ metadata["model_1_income_hgbm"] = {
     "description": "Predicts whether an adult earns >$50K/year. Classic fairness benchmark for gender bias.",
     "domain": "Finance / Social Policy",
     "model_type": "HistGradientBoostingClassifier (400 iter, lr=0.05, depth=6, balanced)",
+    "test_metrics": test_metrics1,
 }
 
 
@@ -223,7 +233,7 @@ model2 = RandomForestClassifier(
     random_state=42,
 )
 model2.fit(X2_tr, y2_tr)
-evaluate("Credit Default — Random Forest", model2, X2_tr, y2_tr, X2_te, y2_te)
+test_metrics2 = evaluate("Credit Default — Random Forest", model2, X2_tr, y2_tr, X2_te, y2_te)
 
 save_joblib(model2, "trained_models/model_2_credit_rf.joblib")
 save_processed(df2, FEAT2, "default", "SEX_label", "credit_default_processed.csv")
@@ -238,6 +248,7 @@ metadata["model_2_credit_rf"] = {
     "description": "Predicts credit card payment default using full 6-month payment history. Tests gender-based fairness.",
     "domain": "Banking / Credit Risk",
     "model_type": "RandomForest (300 trees, depth=10, sqrt features, balanced)",
+    "test_metrics": test_metrics2,
 }
 
 
@@ -308,7 +319,7 @@ model3 = Pipeline([
     )),
 ])
 model3.fit(X3_tr, y3_tr)
-evaluate("Recidivism — Logistic Regression (ElasticNet)", model3, X3_tr, y3_tr, X3_te, y3_te)
+test_metrics3 = evaluate("Recidivism — Logistic Regression (ElasticNet)", model3, X3_tr, y3_tr, X3_te, y3_te)
 
 save_pkl(model3, "trained_models/model_3_recidivism_logreg.pkl")
 save_processed(df3, FEAT3, "Two_yr_Recidivism", "race", "compas_recidivism_processed.csv")
@@ -323,6 +334,7 @@ metadata["model_3_recidivism_logreg"] = {
     "description": "Predicts 2-year recidivism using ProPublica COMPAS data. Tests racial bias in criminal justice.",
     "domain": "Criminal Justice",
     "model_type": "Logistic Regression (ElasticNet, C=0.5, balanced)",
+    "test_metrics": test_metrics3,
 }
 
 
@@ -393,7 +405,7 @@ model4 = GradientBoostingClassifier(
     random_state=42,
 )
 model4.fit(X4_tr, y4_tr)
-evaluate("Heart Disease — Gradient Boosting", model4, X4_tr, y4_tr, X4_te, y4_te)
+test_metrics4 = evaluate("Heart Disease — Gradient Boosting", model4, X4_tr, y4_tr, X4_te, y4_te)
 
 save_pkl(model4, "trained_models/model_4_heart_gbm.pkl")
 save_processed(df4, FEAT4, "target", "sex_label", "heart_disease_processed.csv")
@@ -408,6 +420,7 @@ metadata["model_4_heart_gbm"] = {
     "description": "Detects heart disease presence. Tests sex and age disparities in medical diagnosis.",
     "domain": "Healthcare / Medical Diagnosis",
     "model_type": "GradientBoosting (300 trees, depth=3, lr=0.05, subsample=0.8)",
+    "test_metrics": test_metrics4,
 }
 
 
@@ -461,7 +474,7 @@ model5 = Pipeline([
     )),
 ])
 model5.fit(X5_tr, y5_tr)
-evaluate("Employee Attrition — MLP Neural Network", model5, X5_tr, y5_tr, X5_te, y5_te)
+test_metrics5 = evaluate("Employee Attrition — MLP Neural Network", model5, X5_tr, y5_tr, X5_te, y5_te)
 
 save_pkl(model5, "trained_models/model_5_attrition_mlp.pkl")
 save_processed(df5, FEAT5, "Attrition_binary", "Gender", "ibm_hr_attrition_processed.csv")
@@ -476,6 +489,7 @@ metadata["model_5_attrition_mlp"] = {
     "description": "Predicts employee attrition using IBM HR data. Tests gender fairness in HR decisions.",
     "domain": "HR / People Analytics",
     "model_type": "MLP (256→128→64→32 ReLU, L2 alpha=0.01, adaptive LR, early stopping)",
+    "test_metrics": test_metrics5,
 }
 
 

@@ -60,6 +60,7 @@ interface ModelCard {
     recall: number;
     f1_score: number;
   };
+  metrics_source?: string;
   additional_info?: any;
 }
 
@@ -362,6 +363,11 @@ export default function TransparencyDetailPage() {
                   <Assessment color="success" />
                   <Typography variant="h6">Model Performance</Typography>
                 </Box>
+                {transparencyData.model_card.metrics_source && (
+                  <Typography variant="body2" color="text.secondary" mb={2}>
+                    Metrics from: {transparencyData.model_card.metrics_source}
+                  </Typography>
+                )}
 
                 <Box
                   sx={{
@@ -623,8 +629,8 @@ export default function TransparencyDetailPage() {
               >
                 Below are {transparencyData.sample_predictions.length} example
                 predictions showing how specific features contributed to each
-                decision. Positive values push toward one class, negative toward
-                the other.
+                decision. Positive values push toward the predicted class, negative values
+                away from it.
               </Typography>
 
               <Box display="flex" flexDirection="column" gap={2}>

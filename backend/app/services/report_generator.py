@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import textwrap
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import UUID
@@ -13,9 +14,12 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.models.ml_model import MLModel
 from app.models.project import Project
+from app.models.requirement import REQUIREMENT_CODES
 from app.models.validation import Validation, ValidationResult
 from app.models.validation_suite import ValidationSuite
 from app.services.traceability_service import TraceabilityService
+from app.validators.accountability_tracker import run_artifact_dir
+from app.validators.differential_privacy import HEURISTIC_LABEL, HEURISTIC_NOTE
 
 # Jinja2 environment for HTML report templates
 _TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "templates")
@@ -27,13 +31,7 @@ class ReportGenerator:
         self.db = db
 
     def _artifact_path(self, run_id: str, filename: str) -> str:
-        return os.path.join(
-            settings.mlflow_artifact_location,
-            "1",
-            run_id,
-            "artifacts",
-            filename,
-        )
+        return os.path.join(run_artifact_dir(run_id), filename)
 
     def _load_artifact_json(self, run_id: Optional[str], filename: str, default: Any) -> Any:
         if not run_id:
@@ -118,9 +116,10 @@ class ReportGenerator:
         privacy_report = privacy.get("report", {}) if isinstance(privacy.get("report"), dict) else {}
         privacy_status = str(privacy.get("status", "not_run"))
         if privacy_status == "completed":
-            pii_detected = privacy_report.get("pii_detected", [])
-            pii_count = len(pii_detected) if isinstance(pii_detected, list) else 0
-            checks.append(f"PII detection: {pii_count} flagged column(s)")
+            if privacy_report.get("pii_results"):
+                checks.append(f"PII detection: {len(self._pii_columns(privacy_report))} flagged column(s)")
+            else:
+                checks.append("PII detection: no result (not run or failed)")
 
             k_anonymity = privacy_report.get("k_anonymity", {}) if isinstance(privacy_report, dict) else {}
             if isinstance(k_anonymity, dict) and k_anonymity:
@@ -136,6 +135,11 @@ class ReportGenerator:
             checks.append("Privacy checks: not run")
 
         return checks
+
+    @staticmethod
+    def _pii_columns(privacy_report: Dict[str, Any]) -> List[str]:
+        """Names of the columns flagged as PII in a saved privacy report."""
+        return [str(p.get("column_name")) for p in privacy_report.get("pii_results") or [] if p.get("is_pii")]
 
     def format_executive_summary(self, validation_results: Dict[str, Any]) -> str:
         validations = validation_results.get("validations", {})
@@ -231,6 +235,12 @@ class ReportGenerator:
             "model_card.json",
             {},
         )
+        lime_artifact = self._load_artifact_json(
+            transparency_validation.mlflow_run_id if transparency_validation else None,
+            "lime_explanations.json",
+            {},
+        )
+        lime_explanations = lime_artifact.get("lime_explanations", [])
         sample_predictions_artifact = self._load_artifact_json(
             transparency_validation.mlflow_run_id if transparency_validation else None,
             "sample_predictions.json",
@@ -262,6 +272,8 @@ class ReportGenerator:
                 "feature_importance": transparency_data,
                 "model_card": model_card,
                 "sample_predictions": sample_predictions,
+                "lime_explanations": lime_explanations,
+                "explanation_fidelity": lime_artifact.get("explanation_fidelity"),
                 "warning": transparency_warning,
                 "mlflow_run_id": transparency_validation.mlflow_run_id if transparency_validation else None,
             },
@@ -284,6 +296,7 @@ class ReportGenerator:
             "overall_passed": bool(suite.overall_passed),
             "executive_summary": self.format_executive_summary({"validations": validations_payload}),
             "validations": validations_payload,
+            "requirement_ids": REQUIREMENT_CODES,
             "recommendations": self._generate_recommendations(validations_payload),
             "generated_at": datetime.utcnow().isoformat(),
         }
@@ -326,12 +339,11 @@ class ReportGenerator:
 
         privacy_section = validations.get("privacy", {}) if isinstance(validations, dict) else {}
         privacy = privacy_section.get("report", {}) if isinstance(privacy_section.get("report"), dict) else {}
-        pii_detected = privacy.get("pii_detected", []) if isinstance(privacy, dict) else []
-        if pii_detected:
-            pii_cols = [str(c) for c in pii_detected[:3]]
+        pii_cols = self._pii_columns(privacy)
+        if pii_cols:
             recommendations.append(
                 "Remove, mask, or tokenize detected PII columns "
-                f"({', '.join(pii_cols)}) before model training/inference."
+                f"({', '.join(pii_cols[:3])}{', ...' if len(pii_cols) > 3 else ''}) before model training/inference."
             )
 
         k_anonymity = privacy.get("k_anonymity", {}) if isinstance(privacy, dict) else {}
@@ -391,7 +403,7 @@ class ReportGenerator:
         total = len(suites)
         passed = sum(1 for s in suites if s.overall_passed)
 
-        traceability = await TraceabilityService.build_traceability_matrix(self.db, project_id)
+        traceability = await TraceabilityService().build_traceability_matrix(self.db, project_id)
 
         return {
             "project_id": str(project.id),
@@ -435,15 +447,14 @@ class ReportGenerator:
         
         y_position -= line_height * 2  # Add spacing after title
         
-        # Body lines (regular font)
-        for line in body_lines:
-            if y_position < 50:  # Bottom margin check
-                break  # Would need multi-page support here
-            
-            # Wrap long lines
-            line_str = str(line)
-            if len(line_str) > 90:
-                line_str = line_str[:87] + "..."
+        # Body lines (regular font), wrapped and continued on new pages as needed
+        pages: List[bytes] = []
+        wrapped = [part for line in body_lines for part in (textwrap.wrap(str(line), 90) or [""])]
+        for line_str in wrapped:
+            if y_position < 50:  # Bottom margin: start a new page
+                pages.append("\n".join(content_parts).encode("latin-1", errors="replace"))
+                content_parts = []
+                y_position = page_height - margin_top
             
             content_parts.append("BT")
             content_parts.append(f"/F1 {font_size} Tf")
@@ -453,33 +464,27 @@ class ReportGenerator:
             
             y_position -= line_height
         
-        content_stream = "\n".join(content_parts).encode("latin-1", errors="replace")
+        pages.append("\n".join(content_parts).encode("latin-1", errors="replace"))
         
-        # Build PDF structure
-        objs: List[bytes] = []
-        
-        # Object 1: Catalog
-        objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-        
-        # Object 2: Pages
-        objs.append(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
-        
-        # Object 3: Page
-        objs.append(
-            f"3 0 obj\n<< /Type /Page /Parent 2 0 R "
-            f"/MediaBox [0 0 {page_width} {page_height}] "
-            f"/Resources << /Font << /F1 5 0 R >> >> "
-            f"/Contents 4 0 R >>\nendobj\n".encode()
-        )
-        
-        # Object 4: Content stream
-        objs.append(
-            b"4 0 obj\n<< /Length " + str(len(content_stream)).encode() + 
-            b" >>\nstream\n" + content_stream + b"\nendstream\nendobj\n"
-        )
-        
-        # Object 5: Font
-        objs.append(b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+        # Build PDF structure: 1 = catalog, 2 = page list, 3 = font, then page + content pairs
+        kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
+        objs: List[bytes] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>\nendobj\n".encode(),
+            b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        ]
+        for i, content_stream in enumerate(pages):
+            page_id = 4 + 2 * i
+            objs.append(
+                f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {page_width} {page_height}] "
+                f"/Resources << /Font << /F1 3 0 R >> >> "
+                f"/Contents {page_id + 1} 0 R >>\nendobj\n".encode()
+            )
+            objs.append(
+                f"{page_id + 1} 0 obj\n<< /Length {len(content_stream)} >>\nstream\n".encode()
+                + content_stream + b"\nendstream\nendobj\n"
+            )
         
         # Assemble PDF
         pdf = b"%PDF-1.4\n"
@@ -551,8 +556,8 @@ class ReportGenerator:
         validations = report_data.get("validations", {})
         fairness = validations.get("fairness", {})
         if fairness.get("status") == "completed":
-            lines.append("FAIRNESS:")
-            for result in fairness.get("results", [])[:10]:  # Limit to prevent overflow
+            lines.append(f"{REQUIREMENT_CODES['fairness']} FAIRNESS:")
+            for result in fairness.get("results", []):
                 status = "PASS" if result.get("passed") else "FAIL"
                 metric = result.get("metric_name", "unknown")
                 formatted_value = self._format_metric_value(result.get("metric_value"), precision=3)
@@ -562,7 +567,7 @@ class ReportGenerator:
         # Add transparency status
         transparency = validations.get("transparency", {})
         if transparency.get("status") == "completed":
-            lines.append("TRANSPARENCY: COMPLETED")
+            lines.append(f"{REQUIREMENT_CODES['transparency']} TRANSPARENCY: COMPLETED")
             lines.append("")
         
         # Add privacy status
@@ -570,8 +575,12 @@ class ReportGenerator:
         if privacy.get("status") == "completed":
             passed = privacy.get("report", {}).get("overall_passed")
             status = "PASS" if passed else "FAIL"
-            lines.append(f"PRIVACY: {status}")
+            lines.append(f"{REQUIREMENT_CODES['privacy']} PRIVACY: {status}")
             lines.append("")
+        
+        if validations:
+            accountability = self._principle_statuses(validations)["accountability"]
+            lines.extend([f"{REQUIREMENT_CODES['accountability']} ACCOUNTABILITY: {accountability}", ""])
         
         lines.extend([
             "=" * 70,
@@ -584,13 +593,8 @@ class ReportGenerator:
         if not recommendations:
             recommendations = self._generate_recommendations(report_data.get("validations", {}))
 
-        for rec in recommendations[:8]:  # Limit recommendations
-            rec_text = str(rec) if rec is not None else "N/A"
-            # Wrap long recommendations
-            if len(rec_text) > 80:
-                lines.append(f"- {rec_text[:77]}...")
-            else:
-                lines.append(f"- {rec_text}")
+        for rec in recommendations:
+            lines.append(f"- {rec if rec is not None else 'N/A'}")
         
         lines.extend([
             "",
@@ -601,7 +605,122 @@ class ReportGenerator:
         
         return self._simple_pdf_bytes(title, lines)
 
-    # ── Compliance Certificate PDF ──────────────────────────────────────
+    @staticmethod
+    def _principle_statuses(validations: Dict[str, Any]) -> Dict[str, str]:
+        """PASS / FAIL / NOT RUN for each ethical principle."""
+        def status(key: str) -> str:
+            section = validations.get(key, {})
+            st = section.get("status", "not_run")
+            if st == "not_run":
+                return "NOT RUN"
+            if key == "fairness":
+                results = section.get("results", [])
+                return "PASS" if results and all(r.get("passed") for r in results) else "FAIL"
+            if key == "privacy":
+                return "PASS" if section.get("overall_passed") is True else "FAIL"
+            return "PASS" if st == "completed" else "FAIL"
+
+        return {
+            **{key: status(key) for key in ("fairness", "transparency", "privacy")},
+            "accountability": "PASS" if validations.get("accountability") else "RECORDED",
+        }
+
+    def generate_excel_report(self, report: Dict[str, Any]) -> bytes:
+        """Generate the validation report as an .xlsx workbook."""
+        from openpyxl import Workbook
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        from openpyxl.styles import Font
+
+        workbook = Workbook()
+        workbook.remove(workbook.active)
+
+        def add_sheet(title: str, header: List[str], rows: List[List[Any]]) -> None:
+            sheet = workbook.create_sheet(title)
+            for row in [header, *rows]:
+                sheet.append([
+                    value if value is None or isinstance(value, (int, float))
+                    else ILLEGAL_CHARACTERS_RE.sub("", str(value))
+                    for value in row
+                ])
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.data_type == "f":  # user text starting with "=" must not run as a formula
+                        cell.data_type = "s"
+            for cell in sheet[1]:
+                cell.font = Font(bold=True)
+            for column in sheet.columns:
+                width = max(len(str(cell.value or "")) for cell in column)
+                sheet.column_dimensions[column[0].column_letter].width = min(width + 2, 60)
+            sheet.freeze_panes = "A2"
+
+        validations = report.get("validations", {})
+        statuses = self._principle_statuses(validations)
+        add_sheet("Summary", ["Field", "Value"], [
+            ["Project", report.get("project_name")],
+            ["Model", report.get("model_name")],
+            ["Dataset", report.get("dataset_name")],
+            ["Validation date", report.get("validation_date")],
+            ["Overall status", str(report.get("overall_status") or "N/A").upper()],
+            ["Executive summary", report.get("executive_summary")],
+            ["Suite ID", report.get("validation_suite_id")],
+        ])
+        add_sheet("Requirements", ["Requirement ID", "Principle", "Status"], [
+            [code, principle.capitalize(), statuses[principle]]
+            for principle, code in REQUIREMENT_CODES.items()
+        ])
+        add_sheet("Fairness", ["Requirement ID", "Metric", "Value", "Threshold", "Status"], [
+            [
+                REQUIREMENT_CODES["fairness"], r.get("metric_name"), r.get("metric_value"),
+                r.get("threshold"), "PASS" if r.get("passed") else "FAIL",
+            ]
+            for r in validations.get("fairness", {}).get("results", [])
+            if r.get("metric_name") != "group_confusion_matrices"
+        ])
+
+        transparency = validations.get("transparency", {})
+        model_card = transparency.get("model_card") or {}
+        source = model_card.get("metrics_source")
+        code = REQUIREMENT_CODES["transparency"]
+        add_sheet("Transparency", ["Requirement ID", "Type", "Name", "Value", "Note"], [
+            *([code, "Model metric", name, value, source]
+              for name, value in (model_card.get("performance_metrics") or {}).items()),
+            *([code, "SHAP importance", name, value, None]
+              for name, value in (transparency.get("feature_importance") or {}).items()),
+            *([code, "LIME contribution", name, value, f"Sample {lime.get('sample_index')}"]
+              for lime in transparency.get("lime_explanations") or []
+              for name, value in (lime.get("feature_contributions") or {}).items()),
+        ])
+
+        privacy = validations.get("privacy", {}).get("report") or {}
+        code = REQUIREMENT_CODES["privacy"]
+        rows: List[List[Any]] = [
+            [code, "PII detected", p.get("column_name"), None, "FAIL", p.get("pii_type")]
+            for p in privacy.get("pii_results") or [] if p.get("is_pii")
+        ]
+        k = privacy.get("k_anonymity")
+        if k:
+            rows.append([code, "k-Anonymity", k.get("actual_min_k"), k.get("k_value"),
+                         "PASS" if k.get("satisfies_k") else "FAIL", None])
+        l_div = privacy.get("l_diversity")
+        if l_div:
+            rows.append([code, "l-Diversity", l_div.get("actual_min_l"), l_div.get("l_value"),
+                         "PASS" if l_div.get("satisfies_l") else "FAIL", None])
+        risk = privacy.get("differential_privacy")
+        if risk:
+            rows.append([code, HEURISTIC_LABEL, risk.get("measured_epsilon"), risk.get("target_epsilon"),
+                         "PASS" if risk.get("budget_satisfied") else "FAIL", HEURISTIC_NOTE])
+        hipaa = privacy.get("hipaa")
+        if hipaa:
+            rows.append([code, "HIPAA Safe Harbor", hipaa.get("passed_checks"), hipaa.get("total_checks"),
+                         "PASS" if hipaa.get("overall_passed") else "FAIL", None])
+        add_sheet("Privacy", ["Requirement ID", "Check", "Value", "Target", "Status", "Note"], rows)
+        add_sheet("Recommendations", ["Recommendation"], [[r] for r in report.get("recommendations", [])])
+
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        return buffer.getvalue()
+
+    # ── HTML report ─────────────────────────────────────────────────────
     async def generate_html_report(self, validation_suite_id: UUID) -> str:
         """Render a self-contained HTML report using Jinja2."""
         report = await self.generate_validation_report(validation_suite_id)
@@ -630,6 +749,11 @@ class ReportGenerator:
             privacy_report=privacy_report_raw,
             recommendations=report.get("recommendations", []),
             validation_suite_id=str(validation_suite_id),
+            requirement_ids=REQUIREMENT_CODES,
+            principle_statuses=self._principle_statuses(validations),
+            model_card=transparency.get("model_card", {}),
+            heuristic_label=HEURISTIC_LABEL,
+            heuristic_note=HEURISTIC_NOTE,
             generated_at=datetime.utcnow().isoformat(),
         )
         return html
@@ -649,29 +773,7 @@ class ReportGenerator:
 
         validations = report.get("validations", {})
 
-        # Determine per-principle scores
-        def _principle_status(key: str) -> str:
-            section = validations.get(key, {})
-            st = section.get("status", "not_run")
-            if st == "not_run":
-                return "NOT RUN"
-            if key == "fairness":
-                results = section.get("results", [])
-                if results and all(r.get("passed") for r in results):
-                    return "PASS"
-                return "FAIL"
-            if key == "privacy":
-                if section.get("overall_passed") is True:
-                    return "PASS"
-                return "FAIL"
-            if key == "transparency":
-                return "PASS" if st == "completed" else "FAIL"
-            return "N/A"
-
-        fairness_status = _principle_status("fairness")
-        transparency_status = _principle_status("transparency")
-        privacy_status = _principle_status("privacy")
-        accountability_status = "PASS" if validations.get("accountability") else "RECORDED"
+        statuses = self._principle_statuses(validations)
 
         # Build certificate body with proper formatting
         compliance_checks = self._build_certificate_compliance_checks(validations)
@@ -705,10 +807,10 @@ class ReportGenerator:
             "ETHICAL PRINCIPLE SCORES",
             "-" * 70,
             "",
-            f"  Fairness:           {fairness_status:>15}",
-            f"  Transparency:       {transparency_status:>15}",
-            f"  Privacy:            {privacy_status:>15}",
-            f"  Accountability:     {accountability_status:>15}",
+            *(
+                f"  {code} {principle.capitalize() + ':':<20}{statuses[principle]:>15}"
+                for principle, code in REQUIREMENT_CODES.items()
+            ),
             "",
             "",
             "REGULATORY COMPLIANCE CHECKS",

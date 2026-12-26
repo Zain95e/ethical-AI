@@ -86,4 +86,4 @@ class TestProfile:
 
     async def test_get_profile_unauthenticated(self, client: AsyncClient):
         resp = await client.get("/api/v1/auth/me")
-        assert resp.status_code == 403  # No token → forbidden
+        assert resp.status_code in (401, 403)  # No token (the code depends on the FastAPI version)

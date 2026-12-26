@@ -23,6 +23,7 @@ import AssessmentIcon from '@mui/icons-material/Assessment';
 import PictureAsPdfIcon from '@mui/icons-material/PictureAsPdf';
 import CodeIcon from '@mui/icons-material/Code';
 import WebIcon from '@mui/icons-material/Web';
+import TableChartIcon from '@mui/icons-material/TableChart';
 import WorkspacePremiumIcon from '@mui/icons-material/WorkspacePremium';
 import { reportsApi, traceabilityApi } from '../services/api';
 import CertificateModal from '../components/CertificateModal';
@@ -114,10 +115,14 @@ export default function ReportViewerPage() {
 
     const transparencyWarning = data?.validations?.transparency?.warning;
 
-    const firstLime = localExplanations[0];
+    // LIME weights come from lime_explanations, not from the SHAP samples above
+    const firstLime = data?.validations?.transparency?.lime_explanations?.[0];
 
     const privacyReport = data?.validations?.privacy?.report || {};
-    const piiDetected: string[] = privacyReport?.pii_detected || [];
+    // null = no result (the check was not run or it failed), which is not the same as "no PII"
+    const piiDetected: string[] | null = privacyReport.pii_results?.length
+        ? privacyReport.pii_results.filter((p: any) => p.is_pii).map((p: any) => p.column_name)
+        : null;
     const kDist = privacyReport?.k_anonymity?.distribution
         ? Object.entries(privacyReport.k_anonymity.distribution).map(([size, count]) => ({ size: Number(size), count: Number(count) }))
         : [];
@@ -158,6 +163,20 @@ export default function ReportViewerPage() {
             a.click();
             URL.revokeObjectURL(url);
         } catch { /* silent */ }
+    };
+
+    const handleDownloadExcel = async () => {
+        try {
+            const blob = await reportsApi.downloadValidationExcel(suiteId!);
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `validation_report_${suiteId}.xlsx`;
+            a.click();
+            URL.revokeObjectURL(url);
+        } catch {
+            alert('Failed to export the Excel report.');
+        }
     };
 
     if (isLoading) {
@@ -219,6 +238,10 @@ export default function ReportViewerPage() {
                             <ListItemIcon><WebIcon fontSize="small" /></ListItemIcon>
                             <ListItemText>Export HTML</ListItemText>
                         </MenuItem>
+                        <MenuItem onClick={() => { handleDownloadExcel(); handleExportClose(); }}>
+                            <ListItemIcon><TableChartIcon fontSize="small" /></ListItemIcon>
+                            <ListItemText>Export Excel (.xlsx)</ListItemText>
+                        </MenuItem>
                     </Menu>
                 </Box>
             </Box>
@@ -239,10 +262,10 @@ export default function ReportViewerPage() {
             </Card>
 
             <Tabs value={tab} onChange={(_, v) => setTab(v)} variant="scrollable" scrollButtons="auto">
-                <Tab label="Fairness" />
-                <Tab label="Transparency" />
-                <Tab label="Privacy" />
-                <Tab label="Traceability" />
+                <Tab label="ER-01 Fairness" />
+                <Tab label="ER-02 Transparency" />
+                <Tab label="ER-03 Privacy" />
+                <Tab label="ER-04 Accountability (Traceability)" />
                 <Tab label="Remediation" />
             </Tabs>
 
@@ -260,8 +283,10 @@ export default function ReportViewerPage() {
                     <SHAPVisualization globalImportance={shapGlobal} localExplanations={localExplanations} />
                     {firstLime && (
                         <LIMEVisualization
-                            prediction={firstLime.prediction}
-                            contributions={firstLime.contributions.map((c: { feature: string; shap: number }) => ({ feature: c.feature, weight: c.shap }))}
+                            prediction={Number(firstLime.predicted_label ?? 0)}
+                            contributions={Object.entries(firstLime.feature_contributions || {})
+                                .map(([feature, weight]) => ({ feature, weight: Number(weight) }))
+                                .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight))}
                         />
                     )}
                 </Box>

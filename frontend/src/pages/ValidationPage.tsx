@@ -1,3 +1,4 @@
+import { withRequirementCode } from '../utils/requirementCodes';
 import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -213,7 +214,7 @@ const PRIVACY_CHECKS = [
   { key: "pii_detection", label: "PII Detection" },
   { key: "k_anonymity", label: "k-Anonymity" },
   { key: "l_diversity", label: "l-Diversity" },
-  { key: "differential_privacy", label: "Differential Privacy (ε)" },
+  { key: "differential_privacy", label: "Estimated Privacy Risk Score (heuristic)" },
   { key: "hipaa", label: "HIPAA Safe Harbor" },
 ];
 
@@ -282,7 +283,7 @@ export default function ValidationPage() {
   const [kAnonymityK, setKAnonymityK] = useState<number>(5);
   const [kAnonymityConfigs, setKAnonymityConfigs] = useState<
     Array<{ id: string; quasi_identifiers: string[]; k: number }>
-  >([makeKAnonymityConfigRow(5)]);
+  >([]);
   const [lDiversityL, setLDiversityL] = useState<number>(2);
   const [customPiiPatternRows, setCustomPiiPatternRows] = useState<
     PiiPatternRow[]
@@ -638,7 +639,7 @@ export default function ValidationPage() {
               : [],
             k: typeof item?.k === "number" ? item.k : 5,
           }))
-        : [makeKAnonymityConfigRow(5)],
+        : [],
     );
     setLDiversityL(typeof cfg.l_diversity_l === "number" ? cfg.l_diversity_l : 2);
 
@@ -809,7 +810,7 @@ export default function ValidationPage() {
     if (isTemplatePresetActive) return;
     setKAnonymityConfigs((prev) => {
       const next = prev.filter((cfg) => cfg.id !== idToRemove);
-      return next.length > 0 ? next : [makeKAnonymityConfigRow(5)];
+      return next;
     });
   };
 
@@ -881,9 +882,10 @@ export default function ValidationPage() {
     if (
       selectedValidators.includes("privacy") &&
       selectedPrivacyChecks.includes("k_anonymity") &&
-      sanitizedKAnonymityConfigs.length === 0
+      sanitizedKAnonymityConfigs.length === 0 &&
+      quasiIdentifiers.length === 0
     ) {
-      return "Please add at least one k-anonymity configuration with quasi-identifiers.";
+      return "Please select quasi-identifiers (or add a k-anonymity configuration) for k-anonymity.";
     }
     if (selectedValidators.includes("privacy")) {
       for (const [index, cfg] of kAnonymityConfigs.entries()) {
@@ -917,6 +919,8 @@ export default function ValidationPage() {
         return "Please select Quasi-Identifiers for l-diversity.";
       if (!sensitiveAttribute)
         return "Please select Sensitive Attribute for l-diversity.";
+      if (quasiIdentifiers.includes(sensitiveAttribute))
+        return `l-diversity cannot be checked: "${sensitiveAttribute}" is both the sensitive attribute and a quasi-identifier, so every group would contain only one value. Remove it from the quasi-identifiers or choose another sensitive attribute.`;
     }
     return "";
   };
@@ -933,6 +937,19 @@ export default function ValidationPage() {
         ? prev.filter((id) => id !== reqId)
         : [...prev, reqId],
     );
+
+  // Link the first requirement of each principle unless the user already chose some.
+  // They are shown ticked in the next step, so the user can change or clear them.
+  const preselectRequirements = () => {
+    const relevantIds = relevantRequirements.map((r: any) => r.id);
+    if (selectedRequirements.some((reqId) => relevantIds.includes(reqId))) return;
+    const seen = new Set<string>();
+    setSelectedRequirements(
+      relevantRequirements
+        .filter((r: any) => !seen.has(r.principle) && seen.add(r.principle))
+        .map((r: any) => r.id),
+    );
+  };
 
   // Apply thresholds from selected requirements to fairness/privacy config
   const applyRequirementThresholds = () => {
@@ -963,9 +980,7 @@ export default function ValidationPage() {
     setFairnessThresholds(newThresholds);
     setKAnonymityK(newK);
     setKAnonymityConfigs((prev) => {
-      if (prev.length === 0) {
-        return [makeKAnonymityConfigRow(newK)];
-      }
+      if (prev.length === 0) return [];
       const [first, ...rest] = prev;
       return [{ ...first, k: newK }, ...rest];
     });
@@ -1145,7 +1160,7 @@ export default function ValidationPage() {
     setSelectedCustomRuleIds([]);
     setSelectedPrivacyChecks(DEFAULT_PRIVACY_CHECKS);
     setKAnonymityK(5);
-    setKAnonymityConfigs([makeKAnonymityConfigRow(5)]);
+    setKAnonymityConfigs([]);
     setLDiversityL(2);
     setCustomPiiPatternRows([]);
     setSelectedRequirements([]);
@@ -1811,7 +1826,7 @@ export default function ValidationPage() {
                                 setTargetColumn("");
                                 setQuasiIdentifiers([]);
                                 setSensitiveAttribute("");
-                                setKAnonymityConfigs([makeKAnonymityConfigRow(5)]);
+                                setKAnonymityConfigs([]);
                               }}
                             >
                               <ClearIcon fontSize="small" />
@@ -2543,7 +2558,7 @@ export default function ValidationPage() {
                       </Box>
                     )}
 
-                    {/* Differential Privacy config */}
+                    {/* Estimated privacy risk score config */}
                     {selectedPrivacyChecks.includes("differential_privacy") && (
                       <Box
                         sx={{
@@ -2558,7 +2573,7 @@ export default function ValidationPage() {
                             variant="subtitle2"
                             sx={{ mb: 1, fontWeight: 600 }}
                           >
-                            Target ε (epsilon)
+                            Target score (maximum)
                           </Typography>
                           <TextField
                             fullWidth
@@ -2569,7 +2584,7 @@ export default function ValidationPage() {
                               setDpTargetEpsilon(Number(e.target.value))
                             }
                             inputProps={{ min: 0.01, step: 0.1 }}
-                            helperText="Lower ε = stronger privacy guarantee"
+                            helperText="Lower = less estimated risk. This is not a formal privacy guarantee."
                           />
                         </Box>
                         <Box
@@ -2586,7 +2601,7 @@ export default function ValidationPage() {
                             onChange={(_, checked) => setDpApplyNoise(checked)}
                           />
                           <Typography variant="body2">
-                            Apply Laplace noise to enforce ε budget
+                            Also estimate the score after adding Laplace noise (your dataset is not changed)
                           </Typography>
                         </Box>
                       </Box>
@@ -2628,6 +2643,7 @@ export default function ValidationPage() {
                       return;
                     }
                     setFormError("");
+                    preselectRequirements();
                     setActiveStep(2);
                   }}
                 >
@@ -2653,14 +2669,24 @@ export default function ValidationPage() {
               </Typography>
 
               {relevantRequirements.length === 0 ? (
-                <Alert severity="info" sx={{ mb: 3 }}>
-                  No requirements found for the selected validation types (
-                  {selectedValidators.join(", ")}). You can still run the
-                  validation with the thresholds configured in the previous
-                  step.
+                <Alert severity="warning" sx={{ mb: 3 }}>
+                  {(requirements || []).length === 0
+                    ? "This project has no requirements."
+                    : `This project has no requirements for the selected validation types (${selectedValidators.join(", ")}).`}{" "}
+                  You can still run the validation with your manual thresholds,
+                  but the traceability page will show “—” in the Requirement
+                  column. Add requirements to the project first to link them.
                 </Alert>
               ) : (
                 <>
+                  <Alert
+                    severity={selectedRequirements.length === 0 ? "warning" : "info"}
+                    sx={{ mb: 2 }}
+                  >
+                    {selectedRequirements.length === 0
+                      ? "No requirement is selected, so the traceability page will show “—” for this run."
+                      : "Each run links one requirement per principle. If you select several for the same principle, only the last one is linked."}
+                  </Alert>
                   <Box sx={{ display: "flex", gap: 1, mb: 2 }}>
                     <Button
                       size="small"
@@ -2775,7 +2801,7 @@ export default function ValidationPage() {
                                     {req.name}
                                   </Typography>
                                   <Chip
-                                    label={req.principle}
+                                    label={withRequirementCode(req.principle)}
                                     size="small"
                                     sx={{
                                       bgcolor: colors.bg,
@@ -3141,6 +3167,18 @@ export default function ValidationPage() {
                         </Box>
                       )}
 
+                    {results.validations.transparency.model_card
+                      ?.metrics_source && (
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          sx={{ display: "block", mb: 1.5 }}
+                        >
+                          Metrics from:{" "}
+                          {results.validations.transparency.model_card.metrics_source}
+                        </Typography>
+                      )}
+
                     {/* Explanation Fidelity */}
                     {results.validations.transparency.explanation_fidelity !=
                       null && (
@@ -3212,7 +3250,7 @@ export default function ValidationPage() {
                             <Typography variant="subtitle2" sx={{ mb: 0.5 }}>
                               LIME — Sample #{lime.sample_index}
                               {lime.predicted_label != null &&
-                                ` → ${lime.predicted_label}`}
+                                ` → Class ${lime.predicted_label}`}
                               {lime.prediction_probability != null &&
                                 ` (${(lime.prediction_probability * 100).toFixed(1)}%)`}
                             </Typography>

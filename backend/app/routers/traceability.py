@@ -17,7 +17,6 @@ from ..models.user import User
 from ..models.project import Project
 from ..models.requirement import Requirement
 from ..models.validation import Validation
-from ..models.ml_model import MLModel
 from ..models.dataset import Dataset
 from ..services.traceability_service import TraceabilityService
 from ..middleware.logging_config import get_logger
@@ -114,7 +113,7 @@ async def get_root_cause_analysis(
     Traces back to the violated requirement, the contributing
     dataset features, and the model behavior pattern.
     """
-    # Verify ownership via validation → model → project → owner
+    # Verify ownership via validation → dataset → project → owner (every validation has a dataset)
     val_result = await db.execute(
         select(Validation).where(Validation.id == validation_id)
     )
@@ -122,10 +121,10 @@ async def get_root_cause_analysis(
     if not validation:
         raise HTTPException(status_code=404, detail="Validation not found")
 
-    if validation.model_id:
-        model = await db.get(MLModel, validation.model_id)
-        if model:
-            await _verify_project_access(db, current_user, model.project_id)
+    dataset = await db.get(Dataset, validation.dataset_id)
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    await _verify_project_access(db, current_user, dataset.project_id)
 
     analysis = await _service.trace_validation_failure_to_root_cause(db, validation_id)
     return analysis

@@ -6,6 +6,7 @@
  * Summary cards at top + root-cause analysis dialog.
  */
 
+import { withRequirementCode } from '../utils/requirementCodes';
 import { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import {
@@ -335,7 +336,7 @@ function ByDatasetTab({ projectId }: { projectId: string }) {
                     {impact.requirements_impact?.map((ri: any, idx: number) => (
                         <Paper key={idx} variant="outlined" sx={{ p: 2, mb: 1 }}>
                             <Stack direction="row" spacing={1} alignItems="center">
-                                <Chip size="small" label={ri.requirement.principle} color="primary" />
+                                <Chip size="small" label={withRequirementCode(ri.requirement.principle)} color="primary" />
                                 <Typography variant="body2" fontWeight={600}>
                                     {ri.requirement.name}
                                 </Typography>

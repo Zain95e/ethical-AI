@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dataset import Dataset
 from app.models.ml_model import MLModel
-from app.services.model_loader import UniversalModelLoader
+from app.services.model_loader import UniversalModelLoader, encode_text_features
 
 logger = logging.getLogger(__name__)
 
@@ -409,10 +409,9 @@ class RequirementElicitor:
             feature_cols = [c for c in df.columns if c != target] if target else list(df.columns)
 
         X = df[feature_cols].copy()
-        # Label-encode categorical columns so feature count matches what the model was trained on
-        for col in X.select_dtypes(include=["object", "category"]).columns:
-            X[col] = pd.factorize(X[col])[0].astype(float)
-        X = X.fillna(0)
+        X = encode_text_features(X, model)
+        numeric_cols = X.select_dtypes(include=["number", "bool"]).columns
+        X[numeric_cols] = X[numeric_cols].fillna(0)
 
         if X.empty or len(X) == 0:
             logger.warning("No features after preprocessing — skipping model elicitation")
@@ -455,7 +454,7 @@ class RequirementElicitor:
         ))
 
         try:
-            preds = model.predict(X.values)
+            preds = model.predict(X if model.model_type == "sklearn" else X.values)
         except Exception as exc:
             msg = str(exc)
             mismatch = re.search(r"Expected\s+(\d+)\s+features?,\s+got\s+(\d+)", msg, re.IGNORECASE)

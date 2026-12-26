@@ -35,6 +35,19 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
+def ensure_sensitive_not_quasi(
+    quasi_identifiers: Optional[List[str]], sensitive_attribute: Optional[str]
+) -> None:
+    """Reject l-diversity setups where every group would have exactly one sensitive value."""
+    if sensitive_attribute and sensitive_attribute in (quasi_identifiers or []):
+        raise ValueError(
+            f"l-diversity cannot be checked: '{sensitive_attribute}' is both the sensitive "
+            "attribute and a quasi-identifier, so every group would contain only one value. "
+            "Remove it from the quasi-identifiers or choose another sensitive attribute."
+        )
+
+
+
 # ============================================================================
 # PII DETECTION PATTERNS (PRE-COMPILED FOR PERFORMANCE)
 # ============================================================================
@@ -107,7 +120,8 @@ class KAnonymityResult:
     k_value: int
     satisfies_k: bool
     actual_min_k: int
-    violating_groups: List[Dict[str, Any]]  # Groups with < k records
+    violating_groups: List[Dict[str, Any]]  # Sample of groups with < k records
+    violating_groups_count: int  # All violating groups, not just the sample
     total_groups: int
     quasi_identifiers: List[str]
     rows_with_missing_values: int = 0  # FIX: Track missing values
@@ -118,7 +132,7 @@ class KAnonymityResult:
             "k_value": int(self.k_value),
             "satisfies_k": bool(self.satisfies_k),  # Convert numpy bool_ to Python bool
             "actual_min_k": int(self.actual_min_k),
-            "violating_groups_count": int(len(self.violating_groups)),
+            "violating_groups_count": int(self.violating_groups_count),
             "violating_groups": self.violating_groups[:5],  # Sample
             "total_groups": int(self.total_groups),
             "quasi_identifiers": [str(qi) for qi in self.quasi_identifiers],
@@ -134,7 +148,8 @@ class LDiversityResult:
     satisfies_l: bool
     actual_min_l: int
     sensitive_attribute: str
-    violating_groups: List[Dict[str, Any]]
+    violating_groups: List[Dict[str, Any]]  # Sample only
+    violating_groups_count: int  # All violating groups, not just the sample
     total_groups: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
@@ -143,7 +158,7 @@ class LDiversityResult:
             "satisfies_l": bool(self.satisfies_l),  # Convert numpy bool_ to Python bool
             "actual_min_l": int(self.actual_min_l),
             "sensitive_attribute": str(self.sensitive_attribute),
-            "violating_groups_count": int(len(self.violating_groups)),
+            "violating_groups_count": int(self.violating_groups_count),
             "total_groups": int(self.total_groups)
         }
 
@@ -525,6 +540,7 @@ class PrivacyValidator:
             satisfies_k=len(violating) == 0,
             actual_min_k=min_k,
             violating_groups=violating_groups,
+            violating_groups_count=len(violating),
             total_groups=len(grouped),
             quasi_identifiers=quasi_identifiers,
             rows_with_missing_values=int(rows_with_missing),
@@ -580,6 +596,8 @@ class PrivacyValidator:
         if l < 1:
             raise ValueError(f"l must be at least 1, got {l}")
         
+        ensure_sensitive_not_quasi(quasi_identifiers, sensitive_attribute)
+        
         # Validate columns exist
         all_cols = quasi_identifiers + [sensitive_attribute]
         missing = set(all_cols) - set(self.columns)
@@ -621,6 +639,7 @@ class PrivacyValidator:
             actual_min_l=min_l,
             sensitive_attribute=sensitive_attribute,
             violating_groups=violating_groups,
+            violating_groups_count=int(violating_count),
             total_groups=len(diversity)
         )
         
@@ -759,6 +778,12 @@ class PrivacyValidator:
         if not isinstance(requirements, dict):
             raise ValueError("Requirements must be a dictionary")
         
+        # Raised here because the checks below turn errors into warnings
+        l_config = requirements.get('l_diversity') or {}
+        ensure_sensitive_not_quasi(
+            l_config.get('quasi_identifiers'), l_config.get('sensitive_attribute')
+        )
+        
         pii_results = []
         k_anonymity = None
         k_anonymity_configs: List[KAnonymityResult] = []
@@ -801,6 +826,8 @@ class PrivacyValidator:
             except Exception as e:
                 logger.error(f"PII detection failed: {e}")
                 warnings.append(f"PII detection failed: {str(e)}")
+                recommendations.append("PII detection did not finish, so PII may be present. Fix the error and run it again.")
+                overall_passed = False
         
         # k-Anonymity
         if 'k_anonymity' in requirements:
@@ -823,7 +850,7 @@ class PrivacyValidator:
                     recommendations.append(
                         f"Dataset fails {k_req['k']}-anonymity "
                         f"(minimum group size: {k_anonymity.actual_min_k}, "
-                        f"violating groups: {len(k_anonymity.violating_groups)})"
+                        f"violating groups: {k_anonymity.violating_groups_count})"
                     )
                     recommendations.append(
                         f"  → Consider generalizing these columns: {', '.join(k_req['quasi_identifiers'])}"
@@ -902,7 +929,8 @@ class PrivacyValidator:
                     overall_passed = False
                     recommendations.append(
                         f"Dataset fails {l_req['l']}-diversity for '{l_req['sensitive_attribute']}' "
-                        f"(minimum diversity: {l_diversity.actual_min_l})"
+                        f"(minimum diversity: {l_diversity.actual_min_l}, "
+                        f"violating groups: {l_diversity.violating_groups_count})"
                     )
                     recommendations.append(
                         f"  → Some groups have insufficient diversity in sensitive attribute"
@@ -1075,4 +1103,4 @@ def validate_with_template(
     if template not in templates:
         raise ValueError(f"Unknown template: {template}")
     
-    return validator.validate(templates[template])
+    return validator.validate(templates[template])

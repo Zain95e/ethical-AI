@@ -1,5 +1,6 @@
 // Project detail page with model/dataset upload
 
+import { withRequirementCode } from '../utils/requirementCodes';
 import { useState, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
@@ -919,7 +920,7 @@ export default function ProjectDetailPage() {
                                                 )}
                                             </TableCell>
                                             <TableCell>
-                                                <Chip label={req.principle} size="small" />
+                                                <Chip label={withRequirementCode(req.principle)} size="small" />
                                             </TableCell>
                                             <TableCell>
                                                 <Chip

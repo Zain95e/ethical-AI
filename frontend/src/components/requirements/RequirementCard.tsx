@@ -1,5 +1,6 @@
 // RequirementCard.tsx — displays a single ethical requirement
 
+import { withRequirementCode } from '../../utils/requirementCodes';
 import {
     Card,
     CardContent,
@@ -116,7 +117,7 @@ export default function RequirementCard({
                         {/* Principle + Status chips */}
                         <Box sx={{ display: 'flex', gap: 0.75, flexWrap: 'wrap' }}>
                             <Chip
-                                label={requirement.principle}
+                                label={withRequirementCode(requirement.principle)}
                                 size="small"
                                 sx={{ 
                                     bgcolor: isSuggestion ? colors.border : 'background.paper',

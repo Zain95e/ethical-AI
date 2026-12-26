@@ -1,5 +1,6 @@
 // RequirementElicitationPage.tsx — Cognitive RE: auto-generate ethical requirements
 
+import { withRequirementCode } from '../utils/requirementCodes';
 import { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -554,7 +555,7 @@ export default function RequirementElicitationPage() {
                                         </TableCell>
                                         <TableCell>
                                             <Chip
-                                                label={req.principle}
+                                                label={withRequirementCode(req.principle)}
                                                 size="small"
                                                 sx={{
                                                     bgcolor: principleColor[req.principle] + '22',

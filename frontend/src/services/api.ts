@@ -671,6 +671,13 @@ export const reportsApi = {
         return response.data;
     },
 
+    downloadValidationExcel: async (suiteId: string) => {
+        const response = await api.get(`/reports/validation/${suiteId}/xlsx`, {
+            responseType: 'blob',
+        });
+        return response.data as Blob;
+    },
+
     downloadValidationHtml: async (suiteId: string) => {
         const response = await api.get(`/reports/validation/${suiteId}/html`, {
             responseType: 'blob',

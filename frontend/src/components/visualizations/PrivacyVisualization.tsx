@@ -2,7 +2,7 @@ import { Box, Card, CardContent, Typography, Chip, Table, TableHead, TableRow, T
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, RadialBarChart, RadialBar, Cell } from 'recharts';
 
 interface PrivacyVisualizationProps {
-    piiDetected: string[];
+    piiDetected: string[] | null;
     kAnonymityGroups?: Array<{ size: number; count: number }>;
     riskScore: number;
 }
@@ -41,7 +41,9 @@ export default function PrivacyVisualization({ piiDetected, kAnonymityGroups = [
             <Card>
                 <CardContent>
                     <Typography variant="h6" sx={{ mb: 2 }}>PII Detection</Typography>
-                    {piiDetected.length === 0 ? (
+                    {piiDetected === null ? (
+                        <Chip label="No result: PII check was not run or failed" color="warning" />
+                    ) : piiDetected.length === 0 ? (
                         <Chip label="No PII columns detected" color="success" />
                     ) : (
                         <Paper variant="outlined">

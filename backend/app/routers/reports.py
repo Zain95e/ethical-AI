@@ -97,6 +97,27 @@ async def get_validation_report_pdf(
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@router.get("/validation/{validation_suite_id}/xlsx")
+async def get_validation_report_xlsx(
+    validation_suite_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Generate and download an Excel validation report."""
+    await _verify_suite_access(db, validation_suite_id, current_user)
+    generator = ReportGenerator(db)
+    try:
+        report = await generator.generate_validation_report(validation_suite_id)
+        filename = f"validation_report_{validation_suite_id}.xlsx"
+        return Response(
+            content=generator.generate_excel_report(report),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @router.get("/project/{project_id}/compliance")
 async def get_project_compliance_report(
     project_id: UUID,
