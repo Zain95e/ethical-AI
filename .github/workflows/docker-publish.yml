@@ -28,7 +28,7 @@ jobs:
           docker build -t "$BACKEND:latest" -t "$BACKEND:$GITHUB_SHA" ./backend
           docker build -t "$FRONTEND:latest" -t "$FRONTEND:$GITHUB_SHA" -f ./frontend/Dockerfile.prod ./frontend
 
-      - name: Check bundled models and datasets work in the image
+      - name: Check benchmark assets and privacy checks work in the image
         run: docker run --rm "$BACKEND:latest" python scripts/check_benchmark_assets.py
 
       - name: Push
